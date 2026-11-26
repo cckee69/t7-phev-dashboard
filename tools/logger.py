@@ -105,6 +105,7 @@ def decode(hexstr):
 
     if len(b) >= 22:
         d["fuel_pct"]  = b[21]
+        d["hv_state"]  = b[5]
 
 
     # Unpack individual 1-byte tyre pressures from bytes 44-48
@@ -256,14 +257,15 @@ def poll_once(conn, _retried=False):
                 (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                  d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
             print(f"{dt}  battery={d.get('battery')}%  fuel={d.get('fuel_pct')}%  range={d.get('range_km')}km  "
-                  f"odo?={d.get('odo_guess')}  spd={speed}  tyre={d.get('tyre_raw')}  unl={unlocked}")
+                  f"odo?={d.get('odo_guess')}  spd={speed}  tyre={d.get('tyre_raw')}  unl={unlocked}  hv_state={d.get('hv_state')}")
             conn.commit()
             
         else:
             # Speed is 0 or missing — increment our zero-speed counter
-            consecutive_zero_speed += 1
             online_flag = 2
-            
+            if d.get("hv_state") < 2: 
+              consecutive_zero_speed += 1
+              online_flag = 0     
             # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
             if consecutive_zero_speed <= 3:
                 conn.execute(
