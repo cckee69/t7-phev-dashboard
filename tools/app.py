@@ -227,7 +227,7 @@ HTML_TEMPLATE = """
             transition: background-color 0.3s ease, box-shadow 0.3s ease;
         }
         .led-ok { background-color: #2ecc71; box-shadow: 0 0 10px #2ecc71; }
-        .led-empty { background-color: #f39c12; box-shadow: 0 0 10px #f39c12; }
+        .led-empty { background-color: #f1c40f; box-shadow: 0 0 10px #f1c40f; }
         .led-error { background-color: #e74c3c; box-shadow: 0 0 10px #e74c3c; }
         .sub-status-bar {
             display: flex;
