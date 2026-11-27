@@ -869,31 +869,39 @@ def end_trip(trip_type):
         except Exception as e:
             print(f"Log summation warning (defaulting to 0): {e}")
         # --------------------------------------------------------------------------
-
-        db.execute(
-            """
-                UPDATE trips 
-                SET end_time = ?, 
-                    end_odo = ?, 
-                    end_battery = ?, 
-                    end_fuel = ?, 
-                    distance = ?, 
-                    start_battery = start_battery + ?,
-                    start_fuel = start_fuel + ?,
-                    status = 'COMPLETED'
-                WHERE id = ?
-            """,
-            [
-                end_time_str,
-                end_odo,
-                end_battery_kwh,
-                end_fuel_liters,
-                distance,
-                total_kwh_added,
-                total_fuel_added,
-                active_trip["id"],
-            ],
-        )
+        if distance > 1:
+            db.execute(
+                """
+                    UPDATE trips 
+                    SET end_time = ?, 
+                        end_odo = ?, 
+                        end_battery = ?, 
+                        end_fuel = ?, 
+                        distance = ?, 
+                        start_battery = start_battery + ?,
+                        start_fuel = start_fuel + ?,
+                        status = 'COMPLETED'
+                    WHERE id = ?
+                """,
+                [
+                    end_time_str,
+                    end_odo,
+                    end_battery_kwh,
+                    end_fuel_liters,
+                    distance,
+                    total_kwh_added,
+                    total_fuel_added,
+                    active_trip["id"],
+                ],
+            )
+        else:
+            db.execute(
+              """
+                 DELETE from trips
+                 WHERE id = ? AND status = 'ACTIVE'
+              """,
+              [active_trip["id"]],
+            ) 
         db.commit()
 
     return redirect(url_for("index"))
