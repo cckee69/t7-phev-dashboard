@@ -272,7 +272,7 @@ def poll_once(conn, _retried=False):
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                      d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
-                print(f"{dt} [STOPPING BUFFER {consecutive_zero_speed}/3] battery={d.get('battery')}%  spd={speed}")
+                print(f"{dt} [STOPPING BUFFER {consecutive_zero_speed}/3] battery={d.get('battery')}%  spd={speed} hv_state={d.get("hv_state")}")
                 conn.commit()
             else:
                 # After 3 consecutive writes at zero speed, consider fully static and rely on check_parking_deltas
@@ -286,7 +286,7 @@ def poll_once(conn, _retried=False):
                     conn.commit()
                     print(f"{dt} [PARKED & TOPPED UP] Logged new baseline telemetry.")
                 else:
-                    print(f"{dt} [PARKED] Stationary — no delta detected, skipping redundant telemetry write.")
+                    print(f"{dt} [PARKED] Stationary — no delta detected, skipping write. hv_state={d.get("hv_state")}")
 
         return d
 
