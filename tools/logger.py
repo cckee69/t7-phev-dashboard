@@ -269,12 +269,12 @@ def poll_once(conn, _retried=False):
               online_flag = 2
               consecutive_zero_speed = 0
             # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
-            if online_flag != 0 or consecutive_zero_speed<3: 
+            if hv != 0 or consecutive_zero_speed<3: 
                 conn.execute(
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                      d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
-                print(f"{dt} Parking state: battery={d.get('battery')}%  spd={speed} hv_state={hv}")
+                print(f"{dt} Parking state: No: {consecutive_zero_speed}X battery={d.get('battery')}%  spd={speed} hv_state={hv}")
                 conn.commit()
             else:
                 # After 3 consecutive writes at zero speed, consider fully static and rely on check_parking_deltas
