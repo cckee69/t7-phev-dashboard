@@ -244,7 +244,7 @@ def poll_once(conn, _retried=False):
         d = decode(blob)
         speed = d.get("speed", 0.0) or 0.0
         unlocked = d.get("unlocked", False)
-        
+        hv = d.get("hv_state",0)
         # Determine motion state with counter logic
         if speed > 0.0:
             # Reset counter because vehicle is actively moving
@@ -257,22 +257,24 @@ def poll_once(conn, _retried=False):
                 (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                  d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
             print(f"{dt}  battery={d.get('battery')}%  fuel={d.get('fuel_pct')}%  range={d.get('range_km')}km  "
-                  f"odo?={d.get('odo_guess')}  spd={speed}  tyre={d.get('tyre_raw')}  unl={unlocked}  hv_state={d.get('hv_state')}")
+                  f"odo?={d.get('odo_guess')}  spd={speed}  tyre={d.get('tyre_raw')}  unl={unlocked}  hv_state={hv}")
             conn.commit()
             
         else:
             # Speed is 0 or missing — increment our zero-speed counter
-            online_flag = 2
-            if d.get("hv_state") < 2: 
+            if hv < 2: 
               consecutive_zero_speed += 1
-              online_flag = 0     
+              online_flag = 0
+            else:
+              online_flag = 2
+              consecutive_zero_speed = 0
             # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
-            if consecutive_zero_speed <= 3:
+            if online_flag = 2 or consecutive_zero_speed<3: 
                 conn.execute(
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                      d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
-                print(f"{dt} [STOPPING BUFFER {consecutive_zero_speed}/3] battery={d.get('battery')}%  spd={speed} hv_state={d.get("hv_state")}")
+                print(f"{dt} Parking state: battery={d.get('battery')}%  spd={speed} hv_state={hv}")
                 conn.commit()
             else:
                 # After 3 consecutive writes at zero speed, consider fully static and rely on check_parking_deltas
@@ -284,9 +286,9 @@ def poll_once(conn, _retried=False):
                         (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                          d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
                     conn.commit()
-                    print(f"{dt} [PARKED & TOPPED UP] Logged new baseline telemetry.")
+                    print(f"{dt} TOPPED UP State: Battery={d.get('battery')}%  Fuel={d.get('fuel_pct')}%")
                 else:
-                    print(f"{dt} [PARKED] Stationary — no delta detected, skipping write. hv_state={d.get("hv_state")}")
+                    print(f"{dt} Power OFF state: — skipping write. hv_state={hv}")
 
         return d
 
@@ -298,8 +300,8 @@ def poll_once(conn, _retried=False):
     return None
 
 # adaptive cadence (seconds)
-ACTIVE = int(_C.get("poll_active")  or 30)
-PARK   = int(_C.get("poll_parked")  or 120)
+ACTIVE = int(_C.get("poll_active")  or 15)
+PARK   = int(_C.get("poll_parked")  or 30)
 OFFLINE_SLOW = int(_C.get("poll_offline") or 900)
 HOLD = 600
 OFFLINE_AFTER = 3
