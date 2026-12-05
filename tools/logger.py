@@ -156,42 +156,43 @@ def reload_config():
 
 def check_parking_deltas(conn, d, ts):
     cursor = conn.cursor()
-    
-    # Fetch the last valid recorded battery and fuel state (removed 'WHERE online = 1' so parked/charging states are tracked)
-    cursor.execute("SELECT battery, fuel_pct FROM telemetry ORDER BY ts DESC LIMIT 1;")
-    last_row = cursor.fetchone()
-    
+
+    cursor.execute("SELECT battery FROM telemetry WHERE battery IS NOT NULL ORDER BY ts DESC LIMIT 1;")
+    last_bat_row = cursor.fetchone()
+    last_battery = last_bat_row[0] if last_bat_row else None
+
+    cursor.execute("SELECT fuel_pct FROM telemetry WHERE fuel_pct IS NOT NULL ORDER BY ts DESC LIMIT 1;")
+    last_fuel_row = cursor.fetchone()
+    last_fuel = last_fuel_row[0] if last_fuel_row else None
+
     curr_battery = d.get("battery")
     curr_fuel = d.get("fuel_pct")
-    
+
     event_detected = False
 
-    if last_row:
-        last_battery, last_fuel = last_row
-        
-        # 1. Check for stationary Battery increase (External Charging)
-        if last_battery is not None and curr_battery is not None:
-            bat_diff = curr_battery - last_battery
-            if bat_diff > 0:
-                est_kwh = bat_diff * 0.183  
-                cursor.execute(
-                    "INSERT INTO charging_logs (ts, kwh_added) VALUES (?, ?);",
-                    (ts, est_kwh)
-                )
-                print(f"[Auto-Log] Charging detected: +{bat_diff}% battery jump (Est. {est_kwh:.2f} kWh)")
-                event_detected = True
+    # 1. Check for Battery increase (External Charging / Regen top-up)
+    if last_battery is not None and curr_battery is not None:
+        bat_diff = curr_battery - last_battery
+        if bat_diff > 0:
+            est_kwh = bat_diff * 0.183
+            cursor.execute(
+                "INSERT INTO charging_logs (ts, kwh_added) VALUES (?, ?);",
+                (ts, est_kwh)
+            )
+            print(f"[Auto-Log] Charging detected: +{bat_diff}% battery jump (Est. {est_kwh:.2f} kWh)")
+            event_detected = True
 
-        # 2. Check for stationary Fuel increase (Refueling)
-        if last_fuel is not None and curr_fuel is not None:
-            fuel_diff = curr_fuel - last_fuel
-            if fuel_diff > 1:  
-                est_liters = fuel_diff * 0.6  
-                cursor.execute(
-                    "INSERT INTO fuel_logs (ts, liters_added) VALUES (?, ?);",
-                    (ts, est_liters)
-                )
-                print(f"[Auto-Log] Refuel detected: +{fuel_diff}% fuel jump (Est. {est_liters:.1f} Liters)")
-                event_detected = True
+    # 2. Check for Fuel increase (Refueling)
+    if last_fuel is not None and curr_fuel is not None:
+        fuel_diff = curr_fuel - last_fuel
+        if fuel_diff > 1:
+            est_liters = fuel_diff * 0.6
+            cursor.execute(
+                "INSERT INTO fuel_logs (ts, liters_added) VALUES (?, ?);",
+                (ts, est_liters)
+            )
+            print(f"[Auto-Log] Refuel detected: +{fuel_diff}% fuel jump (Est. {est_liters:.1f} Liters)")
+            event_detected = True
 
     conn.commit()
     return event_detected
@@ -245,12 +246,13 @@ def poll_once(conn, _retried=False):
         speed = d.get("speed", 0.0) or 0.0
         unlocked = d.get("unlocked", False)
         hv = d.get("hv_state",0)
+        is_topped_up = False
+        is_topped_up = check_parking_deltas(conn, d, ts)
         # Determine motion state with counter logic
         if speed > 0.0:
             # Reset counter because vehicle is actively moving
             consecutive_zero_speed = 0
             online_flag = 1
-            
             # ACTIVE state: Write telemetry continuously
             conn.execute(
                 "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
@@ -276,10 +278,7 @@ def poll_once(conn, _retried=False):
                      d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
                 print(f"{dt} Parking state: No: {consecutive_zero_speed}X battery={d.get('battery')}%  spd={speed} hv_state={hv}")
                 conn.commit()
-            else:
-                # After 3 consecutive writes at zero speed, consider fully static and rely on check_parking_deltas
-                is_topped_up = check_parking_deltas(conn, d, ts)
-                
+            else: 
                 if is_topped_up:
                     conn.execute(
                         "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
