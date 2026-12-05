@@ -252,7 +252,7 @@ def poll_once(conn, _retried=False):
         if speed > 0.0:
             # Reset counter because vehicle is actively moving
             consecutive_zero_speed = 0
-            online_flag = 1
+            online_flag = 1 #moving
             # ACTIVE state: Write telemetry continuously
             conn.execute(
                 "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
@@ -266,12 +266,12 @@ def poll_once(conn, _retried=False):
             # Speed is 0 or missing — increment our zero-speed counter
             if hv < 2: 
               consecutive_zero_speed += 1
-              online_flag = 0
+              online_flag = 0 #engine off
             else:
-              online_flag = 2
+              online_flag = 2 #parking
               consecutive_zero_speed = 0
             # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
-            if hv != 0 or consecutive_zero_speed<3: 
+            if hv != 0:  # or consecutive_zero_speed<3: 
                 conn.execute(
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
