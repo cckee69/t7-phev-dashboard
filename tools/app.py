@@ -380,10 +380,10 @@ HTML_TEMPLATE = """
                 </div>
                 <!-- Interval Selector -->
                 <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font-size: 0.75rem;">
-                    <option value="300">5 Mins</option>
                     <option value="600">10 Mins</option>
-                    <option value="900" selected>15 Mins</option>
-                    <option value="1800">30 Mins</option>
+                    <option value="900">15 Mins</option>
+                    <option value="1800" selected>30 Mins</option>
+                    <option value="3600">60 Mins</option>
                 </select>
             </div>
             <div class="chart-container">
@@ -411,6 +411,12 @@ HTML_TEMPLATE = """
             </details>
 
             <h3 style="margin-top: 0; font-size: 1.05rem; color: #fff;">Trip History</h3>
+            <div class="history-filter" style="display: flex; gap: 8px; margin-bottom: 10px;">
+                <a href="/?trip=ALL" class="btn {{ 'active' if selected_trip == 'ALL' else '' }}">All</a>
+                <a href="/?trip=A" class="btn {{ 'active' if selected_trip == 'A' else '' }}">Trip A</a>
+                <a href="/?trip=B" class="btn {{ 'active' if selected_trip == 'B' else '' }}">Trip B</a>
+            </div>
+            
               <table class="history-table">
                   <thead>
                       <tr>
@@ -589,7 +595,11 @@ HTML_TEMPLATE = """
 def index():
     rates = load_rates()
     db = get_db()  # Connected to trips.db
-    
+
+    selected_trip = (request.args.get("trip") or "ALL").upper()
+    if selected_trip not in ("ALL", "A", "B"):
+        selected_trip = "ALL"
+
     active_a = db.execute(
         "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
     ).fetchone()
@@ -599,7 +609,7 @@ def index():
 
     start_odo_a = active_a["start_odo"] if active_a else None
     start_odo_b = active_b["start_odo"] if active_b else None
-    
+
     current_telemetry = fetch_car_telemetry(start_odo_a, start_odo_b)
 
     active_a_dict = dict(active_a) if active_a else None
@@ -610,16 +620,32 @@ def index():
     if active_b_dict:
         active_b_dict["live_dist"] = current_telemetry["dist_b"]
 
-    raw_completed = db.execute(
-        "SELECT * FROM trips WHERE status = 'COMPLETED' ORDER BY id DESC LIMIT 10"
-    ).fetchall()
+    if selected_trip in ("A", "B"):
+        raw_completed = db.execute(
+            """
+            SELECT * FROM trips
+            WHERE status = 'COMPLETED' AND trip_type = ?
+            ORDER BY id DESC
+            LIMIT 10
+            """,
+            (selected_trip,),
+        ).fetchall()
+    else:
+        raw_completed = db.execute(
+            """
+            SELECT * FROM trips
+            WHERE status = 'COMPLETED'
+            ORDER BY id DESC
+            LIMIT 10
+            """
+        ).fetchall()
 
     completed_trips = []
-    
+
     for trip in raw_completed:
         kwh_added = 0.0
         fuel_added = 0.0
-        
+
         db_path = DB if DB else "carlinko.db"
         if os.path.exists(db_path):
             try:
@@ -643,23 +669,23 @@ def index():
 
         total_cost, cost_per_km = calculate_trip_cost(
             trip["distance"],
-            trip["start_battery"],  # <-- updated key name
+            trip["start_battery"],
             trip["end_battery"],
-            trip["start_fuel"],     # <-- updated key name
+            trip["start_fuel"],
             trip["end_fuel"],
             rates,
         )
         cost_per_100km = cost_per_km * 100.0
-        
+
         total_start_batt = trip["start_battery"] + kwh_added
         batt_used_kwh = total_start_batt - trip["end_battery"]
 
         total_start_fuel = trip["start_fuel"] + fuel_added
         fuel_used_l = max(0.0, total_start_fuel - trip["end_fuel"])
-        
+
         completed_trips.append({
-            "trip": trip, 
-            "total_cost": total_cost, 
+            "trip": trip,
+            "total_cost": total_cost,
             "cost_per_100km": cost_per_100km,
             "batt_used": batt_used_kwh,
             "fuel_used": fuel_used_l
@@ -670,6 +696,7 @@ def index():
         active_a=active_a_dict,
         active_b=active_b_dict,
         completed_trips=completed_trips,
+        selected_trip=selected_trip,
         rates=rates,
         telemetry=current_telemetry,
     )
