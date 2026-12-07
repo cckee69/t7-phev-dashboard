@@ -410,11 +410,13 @@ HTML_TEMPLATE = """
                 </form>
             </details>
 
-            <h3 style="margin-top: 0; font-size: 1.05rem; color: #fff;">Trip History</h3>
-            <div class="history-filter" style="display: flex; gap: 8px; margin-bottom: 10px;">
-                <a href="/?trip=ALL" class="btn {{ 'active' if selected_trip == 'ALL' else '' }}">All</a>
-                <a href="/?trip=A" class="btn {{ 'active' if selected_trip == 'A' else '' }}">Trip A</a>
-                <a href="/?trip=B" class="btn {{ 'active' if selected_trip == 'B' else '' }}">Trip B</a>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;">
+                <h3 style="margin: 0; font-size: 1.05rem; color: #fff;">Trip History</h3>
+                <div class="history-filter" style="display: flex; gap: 6px;">
+                    <a href="/?trip=ALL" class="btn {{ 'active' if selected_trip == 'ALL' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">All</a>
+                    <a href="/?trip=A" class="btn {{ 'active' if selected_trip == 'A' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">Trip A</a>
+                    <a href="/?trip=B" class="btn {{ 'active' if selected_trip == 'B' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">Trip B</a>
+                </div>
             </div>
             
               <table class="history-table">
