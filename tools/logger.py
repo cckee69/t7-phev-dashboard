@@ -271,7 +271,7 @@ def poll_once(conn, _retried=False):
               online_flag = 2 #parking
               consecutive_zero_speed = 0
             # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
-            if hv != 0:  # or consecutive_zero_speed<3: 
+            if hv != 0 or consecutive_zero_speed<1: 
                 conn.execute(
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
