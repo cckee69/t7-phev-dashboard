@@ -380,10 +380,10 @@ HTML_TEMPLATE = """
                 </div>
                 <!-- Interval Selector -->
                 <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font-size: 0.75rem;">
-                    <option value="600">10 Mins</option>
                     <option value="900">15 Mins</option>
                     <option value="1800" selected>30 Mins</option>
                     <option value="3600">60 Mins</option>
+                    <option value="86400">1 Day</option>                    
                 </select>
             </div>
             <div class="chart-container">
