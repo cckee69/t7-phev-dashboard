@@ -199,6 +199,7 @@ def check_parking_deltas(conn, d, ts):
 
 # Define this near the top of your logger script outside the function
 prev_online_flag = None
+consecutive_zero_speed = 0
 
 def poll_once(conn, _retried=False):
     global TOKEN, consecutive_zero_speed, prev_online_flag
