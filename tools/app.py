@@ -930,6 +930,16 @@ def get_efficiency_trend():
                     cost_rm = (fuel_used * rates["fuel_price_per_l"]) + (elec_used * rates["elec_price_per_kwh"])
                     rm_per_100km = round((cost_rm / dist_km) * 100.0, 2) if dist_km > 0 else 0.0
 
+                    # Always advance running state so the next active bucket has accurate deltas
+                    prev_ts = end_ts
+                    prev_odo = curr_odo
+                    prev_batt_kwh = curr_batt_kwh
+                    prev_fuel_l = curr_fuel_l
+
+                    # Skip empty/parked intervals with no movement or zero cost
+                    if dist_km <= 0 or rm_per_100km <= 0:
+                        continue
+                  
                     bin_start_dt = datetime.fromtimestamp(trip_start_ts + (bin_index * bucket_seconds))
                     if bucket_seconds == 86400:
                         time_label = bin_start_dt.strftime("%m-%d")
