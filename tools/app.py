@@ -741,18 +741,26 @@ def telemetry_status_endpoint():
 def get_efficiency_trend():
     rates = load_rates()
     db = get_db()
-    
-    # Read requested trip letter ('A' or 'B') from the UI toggle
-    target_trip = request.args.get('trip', 'A').upper()
-    try:
-        bucket_seconds = int(request.args.get('interval', 300))
-    except ValueError:
-        bucket_seconds = 300
 
-    # CORRECTED: Query specifically by your trip identifier column (e.g., 'name' or 'trip_name')
-    # Replace 'name' with whatever column name your app uses to distinguish Trip A vs Trip B in the database
+    target_trip = request.args.get('trip', 'A').upper()
+    if target_trip not in ('A', 'B'):
+        target_trip = 'A'
+
+    try:
+        bucket_seconds = int(request.args.get('interval', 1800))
+        if bucket_seconds <= 0:
+            bucket_seconds = 1800
+    except ValueError:
+        bucket_seconds = 1800
+
     trip = db.execute(
-        "SELECT start_time, end_time, start_odo, start_battery, start_fuel FROM trips WHERE trip_type = ? ORDER BY id DESC LIMIT 1",
+        """
+        SELECT start_time, end_time, start_odo, start_battery, start_fuel
+        FROM trips
+        WHERE trip_type = ?
+        ORDER BY id DESC
+        LIMIT 1
+        """,
         (target_trip,)
     ).fetchone()
 
@@ -773,11 +781,11 @@ def get_efficiency_trend():
         try:
             with sqlite3.connect(db_path, timeout=5.0) as conn:
                 cursor = conn.cursor()
-                
+
                 query = f"""
-                    SELECT 
+                    SELECT
                         ((ts - ?) / {bucket_seconds}) AS bin_index,
-                        MAX(ts) as end_ts
+                        MAX(ts) AS end_ts
                     FROM telemetry
                     WHERE ts >= ? AND ts <= ?
                     GROUP BY bin_index
@@ -786,9 +794,10 @@ def get_efficiency_trend():
                 cursor.execute(query, (trip_start_ts, trip_start_ts, trip_end_ts))
                 buckets = cursor.fetchall()
 
-                prev_odo = trip["start_odo"] or 0.0
-                prev_batt_kwh = trip["start_battery"] or 0.0
-                prev_fuel_l = trip["start_fuel"] or 0.0
+                prev_ts = trip_start_ts
+                prev_odo = float(trip["start_odo"] or 0.0)
+                prev_batt_kwh = float(trip["start_battery"] or 0.0)
+                prev_fuel_l = float(trip["start_fuel"] or 0.0)
 
                 for bin_index, end_ts in buckets:
                     cursor.execute(
@@ -799,27 +808,45 @@ def get_efficiency_trend():
                     if not row:
                         continue
 
-                    curr_odo, curr_batt_pct, curr_fuel_pct = row
-                    curr_batt_kwh = ((curr_batt_pct or 0.0) / 100.0) * TOTAL_BATTERY_KWH
-                    curr_fuel_l = ((curr_fuel_pct or 0.0) / 100.0) * TOTAL_FUEL_LITERS
+                    raw_odo, curr_batt_pct, curr_fuel_pct = row
+                    curr_odo = float(raw_odo) if raw_odo is not None else prev_odo
+                    curr_batt_kwh = ((float(curr_batt_pct or 0.0)) / 100.0) * TOTAL_BATTERY_KWH
+                    curr_fuel_l = ((float(curr_fuel_pct or 0.0)) / 100.0) * TOTAL_FUEL_LITERS
 
-                    dist_km = max(0.0, (curr_odo or 0.0) - prev_odo)
-                    elec_used = prev_batt_kwh - curr_batt_kwh
-                    fuel_used = max(0.0, prev_fuel_l - curr_fuel_l)
+                    start_dt_str = datetime.fromtimestamp(prev_ts).strftime("%Y-%m-%d %H:%M:%S")
+                    end_dt_str = datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+                    kwh_added = 0.0
+                    fuel_added = 0.0
+                    try:
+                        cursor.execute(
+                            "SELECT COALESCE(SUM(kwh_added), 0.0) FROM charging_logs WHERE ts > ? AND ts <= ?",
+                            (start_dt_str, end_dt_str)
+                        )
+                        kwh_added = float(cursor.fetchone()[0] or 0.0)
+
+                        cursor.execute(
+                            "SELECT COALESCE(SUM(liters_added), 0.0) FROM fuel_logs WHERE ts > ? AND ts <= ?",
+                            (start_dt_str, end_dt_str)
+                        )
+                        fuel_added = float(cursor.fetchone()[0] or 0.0)
+                    except Exception:
+                        pass
+
+                    dist_km = max(0.0, curr_odo - prev_odo)
+                    elec_used = max(0.0, (prev_batt_kwh + kwh_added) - curr_batt_kwh)
+                    fuel_used = max(0.0, (prev_fuel_l + fuel_added) - curr_fuel_l)
 
                     cost_rm = (fuel_used * rates["fuel_price_per_l"]) + (elec_used * rates["elec_price_per_kwh"])
-                    cost_rm = max(0.0, cost_rm) 
-                    if dist_km > 0:
-                        rm_per_100km = round((cost_rm / dist_km) * 100.0, 2)
-                    else:
-                        rm_per_100km = 0.0
+                    rm_per_100km = round((cost_rm / dist_km) * 100.0, 2) if dist_km > 0 else 0.0
 
                     bin_start_dt = datetime.fromtimestamp(trip_start_ts + (bin_index * bucket_seconds))
-                    time_label = bin_start_dt.strftime('%H:%M')
+                    time_label = bin_start_dt.strftime("%m-%d %H:%M") if bucket_seconds >= 3600 else bin_start_dt.strftime("%H:%M")
 
                     labels.append(time_label)
                     efficiency_data.append(rm_per_100km)
 
+                    prev_ts = end_ts
                     prev_odo = curr_odo
                     prev_batt_kwh = curr_batt_kwh
                     prev_fuel_l = curr_fuel_l
@@ -828,8 +855,8 @@ def get_efficiency_trend():
             print(f"Efficiency trend error: {e}")
 
     return jsonify({
-        "labels": labels[-12:],
-        "efficiency": efficiency_data[-12:]
+        "labels": labels,
+        "efficiency": efficiency_data
     })
 
 @app.route("/start_trip/<trip_type>", methods=["POST"])
