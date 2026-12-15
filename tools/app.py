@@ -257,8 +257,18 @@ HTML_TEMPLATE = """
         
         /* Efficiency Chart Card Styles */
         .chart-card { background: #1e1e1e; border-radius: 12px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); margin-bottom: 16px; text-align: center; }
-        .chart-container { position: relative; height: 220px; width: 100%; margin-top: 10px; }
-
+        .chart-container { 
+                position: relative;
+                height: 220px;
+                width: 100%;
+                overflow-x: auto;
+                overflow-y: hidden;
+                margin-top: 10px;
+        }
+        #efficiencyChart {
+            display: block;
+            height: 210px;
+        }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.8rem; }
         th, td { padding: 8px 4px; text-align: left; border-bottom: 1px solid #2c2c2c; }
         th { color: #888; font-weight: 600; }
@@ -465,7 +475,7 @@ HTML_TEMPLATE = """
                 }]
             },
             options: {
-                responsive: true,
+                responsive: false,
                 maintainAspectRatio: false,
                 plugins: {
                     legend: { display: false }
@@ -509,19 +519,26 @@ HTML_TEMPLATE = """
                 const interval = document.getElementById('intervalSelector').value;
                 const response = await fetch(`/api/efficiency-trend?trip=${currentTripId}&interval=${interval}`);
                 const data = await response.json();
-                
-                let labels = data.labels;
-                let efficiency = data.efficiency;
-                
-                const MAX_BARS = 12;
-                if (labels.length > MAX_BARS) {
-                    labels = labels.slice(-MAX_BARS);
-                    efficiency = efficiency.slice(-MAX_BARS);
-                }
-                
+        
+                const labels = data.labels || [];
+                const efficiency = data.efficiency || [];
+        
+                const container = document.querySelector('.chart-container');
+                const canvas = document.getElementById('efficiencyChart');
+                const pxPerBar = 40;
+                const totalWidth = Math.max(container.clientWidth, labels.length * pxPerBar);
+        
+                canvas.style.width = `${totalWidth}px`;
+                canvas.style.height = `210px`;
+                canvas.width = totalWidth;
+                canvas.height = 210;
+        
                 efficiencyChart.data.labels = labels;
                 efficiencyChart.data.datasets[0].data = efficiency;
+                efficiencyChart.resize();
                 efficiencyChart.update();
+        
+                container.scrollLeft = container.scrollWidth;
             } catch (err) {
                 console.error("Error updating efficiency chart:", err);
             }
