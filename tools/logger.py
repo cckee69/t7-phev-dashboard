@@ -198,10 +198,10 @@ def check_parking_deltas(conn, d, ts):
     return event_detected
 
 # Define this near the top of your logger script outside the function
-consecutive_zero_speed = 0
+prev_online_flag = None
 
 def poll_once(conn, _retried=False):
-    global TOKEN, consecutive_zero_speed
+    global TOKEN, consecutive_zero_speed, prev_online_flag
     if not _retried:
         reload_config()
         conn.executescript(SCHEMA)
@@ -245,15 +245,13 @@ def poll_once(conn, _retried=False):
         d = decode(blob)
         speed = d.get("speed", 0.0) or 0.0
         unlocked = d.get("unlocked", False)
-        hv = d.get("hv_state",0)
-        is_topped_up = False
+        hv = d.get("hv_state", 0)
         is_topped_up = check_parking_deltas(conn, d, ts)
+
         # Determine motion state with counter logic
         if speed > 0.0:
-            # Reset counter because vehicle is actively moving
             consecutive_zero_speed = 0
-            online_flag = 1 #moving
-            # ACTIVE state: Write telemetry continuously
+            online_flag = 1  # moving
             conn.execute(
                 "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                 (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
@@ -261,41 +259,30 @@ def poll_once(conn, _retried=False):
             print(f"{dt}  battery={d.get('battery')}%  fuel={d.get('fuel_pct')}%  range={d.get('range_km')}km  "
                   f"odo?={d.get('odo_guess')}  spd={speed}  tyre={d.get('tyre_raw')}  unl={unlocked}  hv_state={hv}")
             conn.commit()
-            
         else:
-            # Speed is 0 or missing — increment our zero-speed counter
-            if hv < 2: 
-              consecutive_zero_speed += 1
-              online_flag = 0 #engine off
+            if hv < 2:
+                consecutive_zero_speed += 1
+                online_flag = 0  # engine/power off
             else:
-              online_flag = 2 #parking
-              consecutive_zero_speed = 0
-            # If we have seen zero speed fewer than 3 times, FORCE write to capture the stop
-            if hv != 0 or consecutive_zero_speed<1: 
+                online_flag = 2  # parking / ready
+                consecutive_zero_speed = 0
+
+            state_changed = (prev_online_flag is not None and online_flag != prev_online_flag)
+
+            if state_changed or hv != 0 or consecutive_zero_speed <= 1 or is_topped_up:
                 conn.execute(
                     "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
                     (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
                      d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
-                print(f"{dt} Parking state: No: {consecutive_zero_speed}X battery={d.get('battery')}%  spd={speed} hv_state={hv}")
                 conn.commit()
-            else: 
-                if is_topped_up:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
-                        (ts, dt, d.get("battery"), d.get("fuel_pct"), d.get("odo_guess"),
-                         d.get("tyre_raw"), online_flag, d.get("volt12", 0.0), speed))
-                    conn.commit()
-                    print(f"{dt} TOPPED UP State: Battery={d.get('battery')}%  Fuel={d.get('fuel_pct')}%")
-                else:
-                    print(f"{dt} Power OFF state: — skipping write. hv_state={hv}")
+                print(f"{dt} Parking/State write (online={online_flag}): No={consecutive_zero_speed}X "
+                      f"battery={d.get('battery')}%  spd={speed} hv_state={hv}")
+            else:
+                print(f"{dt} Power OFF state: — skipping write. hv_state={hv}")
 
+        prev_online_flag = online_flag
         return d
 
-    # Offline Fallband
-    conn.execute("INSERT INTO telemetry VALUES (?,?,?,?,?,?,?,?,?)",
-                 (ts, dt, None, None, None, None, 0, None, None))
-    conn.commit()
-    print(f"{dt}  (no blob — car offline/basement)")
     return None
 
 # adaptive cadence (seconds)
