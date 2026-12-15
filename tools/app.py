@@ -497,9 +497,10 @@ HTML_TEMPLATE = """
                         ticks: { 
                           color: '#aaa', 
                           font: { size: 10 },
-                          autoSkip: false,
+                          autoSkip: true,
+                          autoSkipPadding: 14,
                           maxRotation: 45,
-                          minRotation: 45
+                          minRotation: 0
                         }
                     }
                 }
@@ -535,21 +536,13 @@ HTML_TEMPLATE = """
                 const efficiency = data.efficiency || [];
         
                 const container = document.querySelector('.chart-container');
-                const canvas = document.getElementById('efficiencyChart');
-                const minBarWidth = 36;
+                const minBarSlotPx = 40; // >= 36px per bar slot
                 const chartHeight = 230;
-                const totalWidth = Math.max(container.clientWidth, labels.length * minBarWidth);
-        
-                canvas.style.width = `${totalWidth}px`;
-                canvas.style.height = `${chartHeight}px`;
-                canvas.width = totalWidth;
-                canvas.height = chartHeight;
-        
-                efficiencyChart.options.scales.x.ticks.minRotation = interval === '86400' ? 0 : 45;
-                efficiencyChart.options.scales.x.ticks.maxRotation = interval === '86400' ? 0 : 45;
+                const totalWidth = Math.max(container.clientWidth, labels.length * minBarSlotPx);
         
                 efficiencyChart.data.labels = labels;
                 efficiencyChart.data.datasets[0].data = efficiency;
+                efficiencyChart.resize(totalWidth, chartHeight);
                 efficiencyChart.update();
         
                 container.scrollLeft = container.scrollWidth;
