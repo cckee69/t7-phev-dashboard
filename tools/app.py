@@ -259,7 +259,7 @@ HTML_TEMPLATE = """
         .chart-card { background: #1e1e1e; border-radius: 12px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); margin-bottom: 16px; text-align: center; }
         .chart-container { 
                 position: relative;
-                height: 220px;
+                height: 245px;
                 width: 100%;
                 overflow-x: auto;
                 overflow-y: hidden;
@@ -269,7 +269,7 @@ HTML_TEMPLATE = """
         #efficiencyChart {
             display: block;
             max-width: none !important;
-            height: 210px;
+
         }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.8rem; }
         th, td { padding: 8px 4px; text-align: left; border-bottom: 1px solid #2c2c2c; }
@@ -473,7 +473,9 @@ HTML_TEMPLATE = """
                     backgroundColor: 'rgba(76, 175, 80, 0.6)',
                     borderColor: 'rgba(76, 175, 80, 1)',
                     borderWidth: 1,
-                    borderRadius: 4
+                    borderRadius: 4,
+                    barPercentage: 0.75,
+                    categoryPercentage: 0.85       
                 }]
             },
             options: {
@@ -534,13 +536,17 @@ HTML_TEMPLATE = """
         
                 const container = document.querySelector('.chart-container');
                 const canvas = document.getElementById('efficiencyChart');
-                const pxPerBar = 40;
-                const totalWidth = Math.max(container.clientWidth, labels.length * pxPerBar);
+                const minBarWidth = 36;
+                const chartHeight = 230;
+                const totalWidth = Math.max(container.clientWidth, labels.length * minBarWidth);
         
                 canvas.style.width = `${totalWidth}px`;
-                canvas.style.height = `210px`;
+                canvas.style.height = `${chartHeight}px`;
                 canvas.width = totalWidth;
-                canvas.height = 210;
+                canvas.height = chartHeight;
+        
+                efficiencyChart.options.scales.x.ticks.minRotation = interval === '86400' ? 0 : 45;
+                efficiencyChart.options.scales.x.ticks.maxRotation = interval === '86400' ? 0 : 45;
         
                 efficiencyChart.data.labels = labels;
                 efficiencyChart.data.datasets[0].data = efficiency;
@@ -849,8 +855,13 @@ def get_efficiency_trend():
                     rm_per_100km = round((cost_rm / dist_km) * 100.0, 2) if dist_km > 0 else 0.0
 
                     bin_start_dt = datetime.fromtimestamp(trip_start_ts + (bin_index * bucket_seconds))
-                    time_label = bin_start_dt.strftime("%m-%d %H:%M") if bucket_seconds >= 3600 else bin_start_dt.strftime("%H:%M")
-
+                    if bucket_seconds == 86400:
+                        time_label = bin_start_dt.strftime("%m-%d")
+                    elif bucket_seconds >= 3600:
+                        time_label = bin_start_dt.strftime("%m-%d %H:%M")
+                    else:
+                        time_label = bin_start_dt.strftime("%H:%M")
+                      
                     labels.append(time_label)
                     efficiency_data.append(rm_per_100km)
 
