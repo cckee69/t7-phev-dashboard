@@ -263,11 +263,12 @@ HTML_TEMPLATE = """
                 width: 100%;
                 overflow-x: auto;
                 overflow-y: hidden;
+                -webkit-overflow-scrolling: touch;
                 margin-top: 10px;
         }
         #efficiencyChart {
             display: block;
-            height: 210px;
+            max-width: none !important;
         }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.8rem; }
         th, td { padding: 8px 4px; text-align: left; border-bottom: 1px solid #2c2c2c; }
@@ -477,6 +478,7 @@ HTML_TEMPLATE = """
             options: {
                 responsive: false,
                 maintainAspectRatio: false,
+                animation: false,
                 plugins: {
                     legend: { display: false }
                 },
@@ -489,7 +491,13 @@ HTML_TEMPLATE = """
                     },
                     x: {
                         grid: { display: false },
-                        ticks: { color: '#aaa', font: { size: 10 } }
+                        ticks: { 
+                          color: '#aaa', 
+                          font: { size: 10 },
+                          autoSkip: false,
+                          maxRotation: 45,
+                          minRotation: 45
+                        }
                     }
                 }
             }
@@ -535,7 +543,6 @@ HTML_TEMPLATE = """
         
                 efficiencyChart.data.labels = labels;
                 efficiencyChart.data.datasets[0].data = efficiency;
-                efficiencyChart.resize();
                 efficiencyChart.update();
         
                 container.scrollLeft = container.scrollWidth;
