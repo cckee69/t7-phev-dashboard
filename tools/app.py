@@ -158,6 +158,7 @@ def fetch_car_telemetry(active_a_start_odo=None, active_b_start_odo=None):
             return {
                 "status": "ok",
                 "car_status": car_status,
+                "online": online_flag,
                 "odo": current_odo,
                 "battery": battery_pct_val,
                 "battery_kwh": battery_kwh,
@@ -202,6 +203,57 @@ def calculate_trip_cost(distance, start_bat, end_bat, start_fuel, end_fuel, rate
 
     return total_cost, cost_per_km
 
+last_online_state = None
+
+
+def sync_trip_a_online(db, prev_online, curr_online, telemetry_data):
+    """
+    Auto-starts Trip A when transitioning from power off (0) to awake/active (1 or 2),
+    and auto-stops Trip A when transitioning from awake/active (1 or 2) to power off (0).
+    Trip B remains manual.
+    """
+    if prev_online is None or curr_online is None or prev_online == curr_online:
+        return
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    curr_odo = float(telemetry_data.get("odo") or 0.0)
+    curr_bat_kwh = (float(telemetry_data.get("battery") or 0.0) / 100.0) * TOTAL_BATTERY_KWH
+    curr_fuel_l = (float(telemetry_data.get("fuel_pct") or 0.0) / 100.0) * TOTAL_FUEL_LITERS
+
+    active_a = db.execute(
+        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+    # Power ON (0 -> 2 or 0 -> 1): start Trip A if none is currently active
+    if prev_online == 0 and curr_online in (1, 2) and not active_a:
+        db.execute(
+            """
+            INSERT INTO trips (
+                trip_type, start_time, start_odo, start_battery, start_fuel, status
+            ) VALUES ('A', ?, ?, ?, ?, 'ACTIVE')
+            """,
+            (now_str, curr_odo, curr_bat_kwh, curr_fuel_l),
+        )
+        db.commit()
+
+    # Power OFF (1 or 2 -> 0): complete active Trip A
+    elif prev_online in (1, 2) and curr_online == 0 and active_a:
+        start_odo = float(active_a["start_odo"] or curr_odo)
+        distance = max(0.0, curr_odo - start_odo) if curr_odo > 0 else 0.0
+        db.execute(
+            """
+            UPDATE trips
+            SET end_time = ?,
+                end_odo = ?,
+                end_battery = ?,
+                end_fuel = ?,
+                distance = ?,
+                status = 'COMPLETED'
+            WHERE id = ?
+            """,
+            (now_str, curr_odo, curr_bat_kwh, curr_fuel_l, distance, active_a["id"]),
+        )
+        db.commit()
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -637,6 +689,20 @@ def index():
     start_odo_b = active_b["start_odo"] if active_b else None
 
     current_telemetry = fetch_car_telemetry(start_odo_a, start_odo_b)
+    global last_online_state
+    curr_online = current_telemetry.get("online")
+    if curr_online is not None:
+        if last_online_state is not None:
+            sync_trip_a_online(db, last_online_state, curr_online, current_telemetry)
+        last_online_state = curr_online
+    active_a = db.execute(
+        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
+    ).fetchone()
+    start_odo_a = active_a["start_odo"] if active_a else None
+    if start_odo_a is not None and current_telemetry.get("odo", 0.0) > 0:
+        current_telemetry["dist_a"] = max(0.0, current_telemetry["odo"] - start_odo_a)
+    else:
+        current_telemetry["dist_a"] = 0.0
 
     active_a_dict = dict(active_a) if active_a else None
     if active_a_dict:
@@ -727,22 +793,39 @@ def index():
         telemetry=current_telemetry,
     )
 
-
 @app.route("/api/telemetry_status", methods=["GET"])
 def telemetry_status_endpoint():
-  db = get_db()
-  active_a = db.execute(
-      "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
-  ).fetchone()
-  active_b = db.execute(
-      "SELECT * FROM trips WHERE trip_type = 'B' AND status = 'ACTIVE' LIMIT 1"
-  ).fetchone()
+    global last_online_state
+    db = get_db()
 
-  start_odo_a = active_a["start_odo"] if active_a else None
-  start_odo_b = active_b["start_odo"] if active_b else None
+    active_a = db.execute(
+        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
+    ).fetchone()
+    active_b = db.execute(
+        "SELECT * FROM trips WHERE trip_type = 'B' AND status = 'ACTIVE' LIMIT 1"
+    ).fetchone()
 
-  data = fetch_car_telemetry(start_odo_a, start_odo_b)
-  return jsonify(data)
+    start_odo_a = active_a["start_odo"] if active_a else None
+    start_odo_b = active_b["start_odo"] if active_b else None
+
+    data = fetch_car_telemetry(start_odo_a, start_odo_b)
+
+    curr_online = data.get("online")
+    if curr_online is not None:
+        if last_online_state is not None:
+            sync_trip_a_online(db, last_online_state, curr_online, data)
+        last_online_state = curr_online
+
+    active_a = db.execute(
+        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
+    ).fetchone()
+    start_odo_a = active_a["start_odo"] if active_a else None
+    if start_odo_a is not None and (data.get("odo") or 0.0) > 0:
+        data["dist_a"] = max(0.0, float(data["odo"]) - float(start_odo_a))
+    else:
+        data["dist_a"] = 0.0
+
+    return jsonify(data)
 
 @app.route('/api/efficiency-trend')
 def get_efficiency_trend():
