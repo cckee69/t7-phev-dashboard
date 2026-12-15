@@ -269,6 +269,7 @@ HTML_TEMPLATE = """
         #efficiencyChart {
             display: block;
             max-width: none !important;
+            height: 210px;
         }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.8rem; }
         th, td { padding: 8px 4px; text-align: left; border-bottom: 1px solid #2c2c2c; }
