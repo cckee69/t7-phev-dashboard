@@ -577,6 +577,24 @@ HTML_TEMPLATE = """
             
             updateEfficiencyChart();
         }
+        let lastTripAActive = {{ 'true' if active_a else 'false' }};
+        //to make sure the trip A get refresh is status change from active to non-active
+        async function checkTelemetryStatus() {
+            try {
+                const res = await fetch('/api/telemetry_status');
+                if (!res.ok) return;
+                const data = await res.json();
+        
+                // Update your existing live telemetry UI elements here...
+        
+                if (typeof data.trip_a_active === 'boolean' && data.trip_a_active !== lastTripAActive) {
+                    lastTripAActive = data.trip_a_active;
+                    window.location.reload();
+                }
+            } catch (err) {
+                console.error("Telemetry poll error:", err);
+            }
+        }
         
         async function updateEfficiencyChart() {
             try {
@@ -824,7 +842,8 @@ def telemetry_status_endpoint():
         data["dist_a"] = max(0.0, float(data["odo"]) - float(start_odo_a))
     else:
         data["dist_a"] = 0.0
-
+      
+    data["trip_a_active"] = active_a is not None
     return jsonify(data)
 
 @app.route('/api/efficiency-trend')
