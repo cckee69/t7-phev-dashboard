@@ -577,24 +577,6 @@ HTML_TEMPLATE = """
             
             updateEfficiencyChart();
         }
-        let lastTripAActive = {{ 'true' if active_a else 'false' }};
-        //to make sure the trip A get refresh is status change from active to non-active
-        async function checkTelemetryStatus() {
-            try {
-                const res = await fetch('/api/telemetry_status');
-                if (!res.ok) return;
-                const data = await res.json();
-        
-                // Update your existing live telemetry UI elements here...
-        
-                if (typeof data.trip_a_active === 'boolean' && data.trip_a_active !== lastTripAActive) {
-                    lastTripAActive = data.trip_a_active;
-                    window.location.reload();
-                }
-            } catch (err) {
-                console.error("Telemetry poll error:", err);
-            }
-        }
         
         async function updateEfficiencyChart() {
             try {
@@ -628,10 +610,21 @@ HTML_TEMPLATE = """
         setInterval(updateEfficiencyChart, 300000);
 
         // General status & telemetry ticker
+        let lastTripAActive = {{ 'true' if active_a else 'false' }};
+        
         function checkTelemetryStatus() {
             fetch('/api/telemetry_status')
-                .then(response => response.json())
+                .then(response => {
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    return response.json();
+                })
                 .then(data => {
+                    if (typeof data.trip_a_active === 'boolean' && data.trip_a_active !== lastTripAActive) {
+                        lastTripAActive = data.trip_a_active;
+                        window.location.reload();
+                        return;
+                    }
+        
                     const led = document.getElementById('led-status');
                     if (led) {
                         led.className = 'led-indicator';
@@ -646,26 +639,28 @@ HTML_TEMPLATE = """
                             led.title = "Car Status: OFFLINE / Dark";
                         }
                     }
+        
                     const voltEl = document.getElementById('val-volt12');
                     if (voltEl && data.volt12 !== undefined) {
-                        voltEl.innerText = data.volt12.toFixed(1) + 'V';
+                        voltEl.innerText = Number(data.volt12).toFixed(1) + 'V';
                     }
-    
+        
                     const tyreEl = document.getElementById('val-tyre');
                     if (tyreEl && data.min_tyre !== undefined) {
                         tyreEl.innerText = data.min_tyre;
                     }
+        
                     if (data.dist_a !== undefined) {
                         const distAEl = document.getElementById('trip-a-mileage-value');
                         if (distAEl) {
-                            distAEl.innerText = data.dist_a.toFixed(0) + ' km';
+                            distAEl.innerText = Number(data.dist_a).toFixed(0) + ' km';
                         }
                     }
-
+        
                     if (data.dist_b !== undefined) {
                         const distBEl = document.getElementById('trip-b-mileage-value');
                         if (distBEl) {
-                            distBEl.innerText = data.dist_b.toFixed(0) + ' km';
+                            distBEl.innerText = Number(data.dist_b).toFixed(0) + ' km';
                         }
                     }
                 })
@@ -678,7 +673,7 @@ HTML_TEMPLATE = """
                     console.error("Failed to fetch live telemetry:", err);
                 });
         }
-
+        
         checkTelemetryStatus();
         setInterval(checkTelemetryStatus, 10000);
     </script>
