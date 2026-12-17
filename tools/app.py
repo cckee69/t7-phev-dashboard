@@ -205,14 +205,14 @@ def calculate_trip_cost(distance, start_bat, end_bat, start_fuel, end_fuel, rate
 
 last_online_state = None
 
-
 def sync_trip_a_online(db, prev_online, curr_online, telemetry_data):
     """
-    Auto-starts Trip A when transitioning from power off (0) to awake/active (1 or 2),
-    and auto-stops Trip A when transitioning from awake/active (1 or 2) to power off (0).
+    State-based sync for Trip A:
+    - If car is awake/active (1 or 2) and no Trip A is active -> start Trip A.
+    - If car is off (0) and a Trip A is active -> complete Trip A.
     Trip B remains manual.
     """
-    if prev_online is None or curr_online is None or prev_online == curr_online:
+    if curr_online is None:
         return
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -224,20 +224,29 @@ def sync_trip_a_online(db, prev_online, curr_online, telemetry_data):
         "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
     ).fetchone()
 
-    # Power ON (0 -> 2 or 0 -> 1): start Trip A if none is currently active
-    if prev_online == 0 and curr_online in (1, 2) and not active_a:
-        db.execute(
+    # Car is ON (1 or 2) -> ensure Trip A is active (with 120s cooldown after last trip)
+    if curr_online in (1, 2) and not active_a:
+        recent = db.execute(
             """
-            INSERT INTO trips (
-                trip_type, start_time, start_odo, start_battery, start_fuel, status
-            ) VALUES ('A', ?, ?, ?, ?, 'ACTIVE')
-            """,
-            (now_str, curr_odo, curr_bat_kwh, curr_fuel_l),
-        )
-        db.commit()
+            SELECT id FROM trips
+            WHERE trip_type = 'A'
+              AND datetime(end_time) >= datetime('now', 'localtime', '-120 seconds')
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        if not recent:
+            db.execute(
+                """
+                INSERT INTO trips (
+                    trip_type, start_time, start_odo, start_battery, start_fuel, status
+                ) VALUES ('A', ?, ?, ?, ?, 'ACTIVE')
+                """,
+                (now_str, curr_odo, curr_bat_kwh, curr_fuel_l),
+            )
+            db.commit()
 
-    # Power OFF (1 or 2 -> 0): complete active Trip A
-    elif prev_online in (1, 2) and curr_online == 0 and active_a:
+    # Car is OFF (0) -> complete active Trip A
+    elif curr_online == 0 and active_a:
         start_odo = float(active_a["start_odo"] or curr_odo)
         distance = max(0.0, curr_odo - start_odo) if curr_odo > 0 else 0.0
         db.execute(
