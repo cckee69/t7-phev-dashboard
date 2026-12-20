@@ -588,18 +588,21 @@ SWIPE_HTML_TEMPLATE = """
     </div>
 
     <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <strong style="color:#00b0ff;">Efficiency Trend</strong>
-        <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:4px;padding:4px;">
-          <option value="900">15 Mins</option>
-          <option value="1800" selected>30 Mins</option>
-          <option value="3600">60 Mins</option>
-          <option value="86400">1 Day</option>
-        </select>
-      </div>
-      <div class="chart-container">
-        <canvas id="efficiencyChart"></canvas>
-      </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <strong style="color:#00b0ff;">Efficiency Trend</strong>
+            <div style="display:flex; gap:4px;">
+              <button type="button" id="modeCompleted" class="pill active" onclick="setChartMode('completed')">Completed</button>
+              <button type="button" id="modeActive" class="pill" onclick="setChartMode('active')">Active</button>
+            </div>
+          </div>
+          <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:4px;padding:4px;">
+            <option value="900">15 Mins</option>
+            <option value="1800" selected>30 Mins</option>
+            <option value="3600">60 Mins</option>
+            <option value="86400">1 Day</option>
+          </select>
+        </div>
     </div>
 
     <div class="card">
@@ -727,11 +730,19 @@ SWIPE_HTML_TEMPLATE = """
         scales: { y: { beginAtZero: true }, x: { ticks: { autoSkip: true, autoSkipPadding: 14 } } }
       }
     });
-
+    let chartMode = 'completed';
+    
+    function setChartMode(mode) {
+      chartMode = mode;
+      document.getElementById('modeCompleted').classList.toggle('active', mode === 'completed');
+      document.getElementById('modeActive').classList.toggle('active', mode === 'active');
+      updateEfficiencyChart();
+    }
+    
     async function updateEfficiencyChart() {
       try {
         const interval = document.getElementById('intervalSelector').value;
-        const res = await fetch(`/api/efficiency-trend?trip=${currentTrack}&interval=${interval}`);
+        const res = await fetch(`/api/efficiency-trend?trip=${currentTrack}&interval=${interval}&mode=${chartMode}`);
         const data = await res.json();
         const labels = [];
         const values = [];
