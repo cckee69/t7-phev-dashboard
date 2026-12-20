@@ -723,18 +723,75 @@ SWIPE_HTML_TEMPLATE = """
     }, { passive: true });
 
     const ctx = document.getElementById('efficiencyChart').getContext('2d');
+    const yGuideLinesPlugin = {
+      id: 'yGuideLines',
+      afterDatasetsDraw(chart) {
+        const { ctx, chartArea, scales } = chart;
+        if (!chartArea || !scales.y) return;
+    
+        const levels = [5, 10, 15];
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.font = '10px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+    
+        levels.forEach(val => {
+          const y = scales.y.getPixelForValue(val);
+          if (y < chartArea.top || y > chartArea.bottom) return;
+    
+          ctx.strokeStyle = val === 15 ? 'rgba(255, 112, 67, 0.55)' : 'rgba(255, 255, 255, 0.22)';
+          ctx.beginPath();
+          ctx.moveTo(chartArea.left, y);
+          ctx.lineTo(chartArea.right, y);
+          ctx.stroke();
+    
+          // Label near the right edge of the visible scroll container so you can read it while scrolled
+          const container = chart.canvas.parentElement;
+          const rightEdge = container
+            ? Math.min(chartArea.right, container.scrollLeft + container.clientWidth - 6)
+            : chartArea.right - 6;
+          ctx.fillStyle = 'rgba(224, 224, 224, 0.65)';
+          ctx.fillText(String(val), rightEdge, y - 2);
+        });
+    
+        ctx.restore();
+      }
+    };
+    
     const efficiencyChart = new Chart(ctx, {
       type: 'bar',
-      data: { labels: [], datasets: [{ label: 'RM / 100km', data: [], backgroundColor: 'rgba(76, 175, 80, 0.65)', borderColor: '#4caf50', borderWidth: 1 }] },
+      data: {
+        labels: [],
+        datasets: [{
+          label: 'RM / 100km',
+          data: [],
+          backgroundColor: 'rgba(76, 175, 80, 0.65)',
+          borderColor: '#4caf50',
+          borderWidth: 1
+        }]
+      },
+      plugins: [yGuideLinesPlugin],
       options: {
-        responsive: false, maintainAspectRatio: false, animation: false,
+        responsive: false,
+        maintainAspectRatio: false,
+        animation: false,
         layout: { padding: { left: 8, right: 12 } },
         plugins: { legend: { display: false } },
-        scales: { y: { beginAtZero: true }, x: { ticks: { autoSkip: true, autoSkipPadding: 14 } } }
+        scales: {
+          y: {
+            beginAtZero: true,
+            min: 0,
+            max: 15,
+            ticks: { stepSize: 5 }
+          },
+          x: { ticks: { autoSkip: true, autoSkipPadding: 14 } }
+        }
       }
     });
-    let chartMode = 'completed';
     
+    let chartMode = 'completed';
     function setChartMode(mode) {
       chartMode = mode;
       document.getElementById('modeCompleted').classList.toggle('active', mode === 'completed');
