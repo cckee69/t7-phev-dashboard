@@ -603,6 +603,9 @@ SWIPE_HTML_TEMPLATE = """
             <option value="86400">1 Day</option>
           </select>
         </div>
+        <div class="chart-container">
+          <canvas id="efficiencyChart"></canvas>
+        </div>
     </div>
 
     <div class="card">
