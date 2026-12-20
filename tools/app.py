@@ -677,8 +677,8 @@ SWIPE_HTML_TEMPLATE = """
 
     function renderTrackCard() {
       document.getElementById('trackTitle').innerText = `Current Trip (${currentTrack})`;
-      document.querySelectorAll('.pill').forEach(p => {
-        p.classList.toggle('active', p.dataset.track === currentTrack);
+      document.querySelectorAll('.pill[data-track]').forEach(p => {
+          p.classList.toggle('active', p.dataset.track === currentTrack);
       });
 
       const trip = activeTrips[currentTrack];
@@ -749,10 +749,20 @@ SWIPE_HTML_TEMPLATE = """
         const data = await res.json();
         const labels = [];
         const values = [];
+        const bgColors = [];
+        const borderColors = [];
+    
         (data.efficiency || []).forEach((v, i) => {
           const num = Number(v || 0);
-          if (num > 0) { values.push(num); labels.push((data.labels || [])[i]); }
+          if (num > 0) {
+            const isLive = Boolean((data.is_active || [])[i]);
+            labels.push((data.labels || [])[i]);
+            values.push(num);
+            bgColors.push(isLive ? 'rgba(255, 179, 0, 0.75)' : 'rgba(76, 175, 80, 0.65)');
+            borderColors.push(isLive ? '#ffb300' : '#4caf50');
+          }
         });
+        
         const container = document.querySelector('.chart-container');
         const width = Math.max(container.clientWidth, labels.length * 42);
         efficiencyChart.data.labels = labels;
