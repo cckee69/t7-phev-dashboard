@@ -363,12 +363,14 @@ def api_telemetry_status():
     data["trip_c_active"] = active_map["C"] is not None
     return jsonify(data)
 
-
 @app.route("/api/efficiency-trend")
 def api_efficiency_trend():
     trip_type = (request.args.get("trip") or "A").upper()
     if trip_type not in VALID_TRIPS:
         trip_type = "A"
+    mode = (request.args.get("mode") or "completed").lower()
+    if mode not in ("completed", "active"):
+        mode = "completed"
     try:
         interval = max(60, int(request.args.get("interval") or 1800))
     except ValueError:
@@ -376,29 +378,65 @@ def api_efficiency_trend():
 
     rates = load_rates()
     db = get_db()
-    rows = db.execute(
-        """
-        SELECT end_time, distance, start_battery, end_battery, start_fuel, end_fuel
-        FROM trips
-        WHERE status = 'COMPLETED' AND trip_type = ? AND end_time IS NOT NULL AND distance > 0
-        ORDER BY end_time ASC
-        """,
-        (trip_type,),
-    ).fetchall()
-
     buckets = {}
-    for r in rows:
-        try:
-            ts = int(datetime.strptime(r["end_time"], "%Y-%m-%d %H:%M:%S").timestamp())
-        except Exception:
-            continue
-        bucket = (ts // interval) * interval
-        cost, _ = calculate_trip_cost(
-            r["distance"], r["start_battery"], r["end_battery"], r["start_fuel"], r["end_fuel"], rates
-        )
-        entry = buckets.setdefault(bucket, {"cost": 0.0, "dist": 0.0})
-        entry["cost"] += cost
-        entry["dist"] += float(r["distance"] or 0.0)
+
+    if mode == "completed":
+        rows = db.execute(
+            """
+            SELECT end_time, distance, start_battery, end_battery, start_fuel, end_fuel
+            FROM trips
+            WHERE status = 'COMPLETED' AND trip_type = ? AND end_time IS NOT NULL AND distance > 0
+            ORDER BY end_time ASC
+            """,
+            (trip_type,),
+        ).fetchall()
+
+        for r in rows:
+            try:
+                ts = int(datetime.strptime(r["end_time"], "%Y-%m-%d %H:%M:%S").timestamp())
+            except Exception:
+                continue
+            bucket = (ts // interval) * interval
+            cost, _ = calculate_trip_cost(
+                r["distance"],
+                r["start_battery"],
+                r["end_battery"],
+                r["start_fuel"],
+                r["end_fuel"],
+                rates,
+            )
+            entry = buckets.setdefault(bucket, {"cost": 0.0, "dist": 0.0})
+            entry["cost"] += cost
+            entry["dist"] += float(r["distance"] or 0.0)
+    else:
+        active_trip = db.execute(
+            """
+            SELECT * FROM trips
+            WHERE status = 'ACTIVE' AND trip_type = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (trip_type,),
+        ).fetchone()
+
+        if active_trip:
+            now_dt = datetime.now()
+            now_ts = int(now_dt.timestamp())
+            telemetry = fetch_car_telemetry({trip_type: active_trip["start_odo"]})
+            live_dist = float(telemetry.get(f"dist_{trip_type.lower()}") or 0.0)
+
+            if live_dist > 0:
+                end_bat_kwh = (float(telemetry.get("battery") or 0.0) / 100.0) * TOTAL_BATTERY_KWH
+                end_fuel_l = (float(telemetry.get("fuel_pct") or 0.0) / 100.0) * TOTAL_FUEL_LITERS
+                kwh_added, fuel_added = sum_mid_trip_topups(active_trip["start_time"], now_dt)
+
+                adj_start_bat = float(active_trip["start_battery"] or 0.0) + kwh_added
+                adj_start_fuel = float(active_trip["start_fuel"] or 0.0) + fuel_added
+
+                cost, _ = calculate_trip_cost(
+                    live_dist, adj_start_bat, end_bat_kwh, adj_start_fuel, end_fuel_l, rates
+                )
+                bucket = (now_ts // interval) * interval
+                buckets[bucket] = {"cost": cost, "dist": live_dist}
 
     labels, efficiency = [], []
     for bucket in sorted(buckets.keys()):
@@ -410,8 +448,7 @@ def api_efficiency_trend():
                 labels.append(time.strftime(fmt, time.localtime(bucket)))
                 efficiency.append(val)
 
-    return jsonify({"labels": labels, "efficiency": efficiency})
-
+    return jsonify({"labels": labels, "efficiency": efficiency, "mode": mode})
 
 @app.route("/")
 def index():
