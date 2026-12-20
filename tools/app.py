@@ -3,25 +3,35 @@ import json
 import os
 import sqlite3
 import sys
-from flask import Flask, g, redirect, render_template_string, request, url_for, jsonify
-import time 
+import time
+from flask import Flask, g, jsonify, redirect, render_template_string, request, url_for
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_DATA = os.environ.get("CARLINKO_DATA") or _HERE
 
 TOTAL_BATTERY_KWH = 18.3
 TOTAL_FUEL_LITERS = 60.0
+VALID_TRIPS = ("A", "B", "C")
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(_HERE)
 try:
-  import server
-  from server import live_poll, DB
+    import server
+    from server import DB as SERVER_DB, live_poll
 except ImportError:
-  server = None
-  live_poll = DB = None
+    server = None
+    live_poll = None
+    SERVER_DB = None
 
 app = Flask(__name__)
-DATABASE = "trips.db"
-RATES_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "rates.json"
+DATABASE = os.path.abspath(
+    os.environ.get("CARLINKO_TRIPS_DB") or os.path.join(_HERE, "trips.db")
 )
+CARLINKO_DB = os.path.abspath(
+    os.path.join(_DATA, "carlinko.db")
+    if os.environ.get("CARLINKO_DATA") and os.path.exists(os.path.join(_DATA, "carlinko.db"))
+    else (SERVER_DB if SERVER_DB and os.path.exists(SERVER_DB) else os.path.join(_HERE, "..", "carlinko.db"))
+)
+RATES_FILE = os.path.join(_HERE, "rates.json")
 
 DEFAULT_RATES = {
     "fuel_price_per_l": 1.99,
@@ -30,56 +40,47 @@ DEFAULT_RATES = {
     "battery_capacity_kwh": 18.3,
 }
 
-def convert_to_units(data):
-    odo = data.get("odo", 0.0)
-    
-    # Convert battery percentage to kWh
-    batt_pct = data.get("battery", 0.0)
-    batt_kwh = (batt_pct / 100.0) * TOTAL_BATTERY_KWH
-    
-    # Convert fuel percentage to liters (60L full tank)
-    fuel_pct = data.get("fuel_pct", 0.0)
-    fuel_liters = (fuel_pct / 100.0) * TOTAL_FUEL_LITERS
-    
-    return odo, batt_kwh, fuel_liters
 
 def load_rates():
-  if os.path.exists(RATES_FILE):
-    try:
-      with open(RATES_FILE, "r") as f:
-        return {**DEFAULT_RATES, **json.load(f)}
-    except Exception as e:
-      print(f"Error loading rates.json: {e}")
-  return DEFAULT_RATES.copy()
+    if os.path.exists(RATES_FILE):
+        try:
+            with open(RATES_FILE, "r") as f:
+                return {**DEFAULT_RATES, **json.load(f)}
+        except Exception as e:
+            print(f"Error loading rates.json: {e}")
+    return DEFAULT_RATES.copy()
 
 
 def save_rates(rates):
-  try:
-    with open(RATES_FILE, "w") as f:
-      json.dump(rates, f, indent=2)
-  except Exception as e:
-    print(f"Error saving rates.json: {e}")
+    try:
+        with open(RATES_FILE, "w") as f:
+            json.dump(rates, f, indent=2)
+    except Exception as e:
+        print(f"Error saving rates.json: {e}")
 
 
 def get_db():
-  db = getattr(g, "_database", None)
-  if db is None:
-    db = g._database = sqlite3.connect(DATABASE)
-    db.row_factory = sqlite3.Row
-  return db
+    db = getattr(g, "_database", None)
+    if db is None:
+        db = g._database = sqlite3.connect(DATABASE, timeout=10.0)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL;")
+        db.execute("PRAGMA busy_timeout=10000;")
+    return db
 
 
 @app.teardown_appcontext
 def close_connection(exception):
-  db = getattr(g, "_database", None)
-  if db is not None:
-    db.close()
+    db = getattr(g, "_database", None)
+    if db is not None:
+        db.close()
 
 
 def init_db():
-  with app.app_context():
-    db = get_db()
-    db.execute("""
+    with app.app_context():
+        db = get_db()
+        db.execute(
+            """
             CREATE TABLE IF NOT EXISTS trips (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 trip_type TEXT DEFAULT 'A',
@@ -94,997 +95,231 @@ def init_db():
                 distance REAL,
                 status TEXT
             )
-        """)
-    try:
-      db.execute("ALTER TABLE trips ADD COLUMN trip_type TEXT DEFAULT 'A'")
-    except sqlite3.OperationalError:
-      pass
-    db.commit()
+            """
+        )
+        try:
+            db.execute("ALTER TABLE trips ADD COLUMN trip_type TEXT DEFAULT 'A'")
+        except sqlite3.OperationalError:
+            pass
+        db.commit()
 
-def fetch_car_telemetry(active_a_start_odo=None, active_b_start_odo=None):
-    """Fetch latest car telemetry directly from the 9-column carlinko.db schema with zero raw hex decoding."""
-    HOLD = 120  # 2 minutes grace period for offline check
+
+def sum_mid_trip_topups(start_time_str, end_time_dt):
+    """Sum charging_logs and fuel_logs from carlinko.db across a trip's time window."""
+    total_kwh_added = 0.0
+    total_fuel_added = 0.0
+
+    if not start_time_str or not os.path.exists(CARLINKO_DB):
+        return total_kwh_added, total_fuel_added
+
+    try:
+        start_epoch = int(datetime.strptime(start_time_str, "%Y-%m-%d %H:%M:%S").timestamp())
+        end_epoch = int(end_time_dt.timestamp())
+
+        with sqlite3.connect(CARLINKO_DB, timeout=10.0) as log_conn:
+            log_conn.execute("PRAGMA busy_timeout=10000;")
+            cur = log_conn.cursor()
+            tables = {
+                row[0]
+                for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+
+            if "charging_logs" in tables:
+                res = cur.execute(
+                    "SELECT SUM(kwh_added) FROM charging_logs WHERE ts BETWEEN ? AND ?",
+                    (start_epoch, end_epoch),
+                ).fetchone()
+                if res and res[0]:
+                    total_kwh_added = float(res[0])
+
+            if "fuel_logs" in tables:
+                res = cur.execute(
+                    "SELECT SUM(liters_added) FROM fuel_logs WHERE ts BETWEEN ? AND ?",
+                    (start_epoch, end_epoch),
+                ).fetchone()
+                if res and res[0]:
+                    total_fuel_added = float(res[0])
+    except Exception as e:
+        print(f"Top-up summation warning (defaulting to 0): {e}")
+
+    return total_kwh_added, total_fuel_added
+
+
+def fetch_car_telemetry(active_odos=None):
+    active_odos = active_odos or {}
+    empty = {
+        "status": "empty_db",
+        "car_status": "OFFLINE",
+        "online": 0,
+        "odo": 0.0,
+        "battery": 0.0,
+        "battery_kwh": 0.0,
+        "fuel_pct": 0.0,
+        "volt12": 0.0,
+        "min_tyre": "--",
+        "dist_a": 0.0,
+        "dist_b": 0.0,
+        "dist_c": 0.0,
+    }
     try:
         if server and hasattr(server, "live_poll"):
             live_poll()
 
-        db_path = DB if DB else "carlinko.db"
-        if os.path.exists(db_path):
-            conn = sqlite3.connect(db_path, timeout=5.0)
-            cursor = conn.cursor()
-            
-            # Select directly from the 9 clean columns in carlinko.db
-            cursor.execute("""
-                SELECT ts, dt, battery, fuel_pct, odo_guess, tyre_raw, online, volt12, speed 
-                FROM telemetry 
-                ORDER BY ts DESC 
-                LIMIT 1
-            """)
-            row = cursor.fetchone()
-            conn.close()
+        if not os.path.exists(CARLINKO_DB):
+            return empty
 
-            if not row:
-                return {
-                    "status": "empty_db", "car_status": "OFFLINE", "odo": 0.0,
-                    "battery": 0.0, "battery_kwh": 0.0, "fuel_pct": 0.0,
-                    "volt12": 0.0, "min_tyre": "--", "msg": "No telemetry records",
-                    "dist_a": 0.0, "dist_b": 0.0
-                }
+        conn = sqlite3.connect(CARLINKO_DB, timeout=5.0)
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT ts, dt, battery, fuel_pct, odo_guess, tyre_raw, online, volt12, speed
+            FROM telemetry
+            ORDER BY ts DESC
+            LIMIT 1
+            """
+        )
+        row = cursor.fetchone()
+        conn.close()
 
-            ts, dt, battery, fuel_pct, odo_guess, tyre_raw, online_flag, volt12, speed = row
-            age = time.time() - ts
+        if not row:
+            return empty
 
-            # --- Direct State Machine using online flag & age ---
-            #if age > HOLD or online_flag == 0:
-            if online_flag == 0:
-                car_status = "OFFLINE"
-            #elif online_flag == 1 or (speed is not None and speed > 0.0):
-            elif online_flag == 1: #or age < HOLD:
-                car_status = "ACTIVE"
-            else:
-                car_status = "PARKED"
+        ts, dt, battery, fuel_pct, odo_guess, tyre_raw, online_flag, volt12, speed = row
+        if online_flag == 0:
+            car_status = "OFFLINE"
+        elif online_flag == 1:
+            car_status = "ACTIVE"
+        else:
+            car_status = "PARKED"
 
-            current_odo = float(odo_guess or 0.0)
-            battery_pct_val = float(battery or 0.0)
-            battery_kwh = round((battery_pct_val / 100.0) * TOTAL_BATTERY_KWH, 2)
-            fuel_val = float(fuel_pct or 0.0)
-            volt12_val = float(volt12 or 0.0)
-            min_tyre = tyre_raw if tyre_raw else "--"
+        current_odo = float(odo_guess or 0.0)
+        battery_pct_val = float(battery or 0.0)
+        battery_kwh = round((battery_pct_val / 100.0) * TOTAL_BATTERY_KWH, 2)
+        fuel_val = float(fuel_pct or 0.0)
+        volt12_val = float(volt12 or 0.0)
 
-            # Compute live distances for Trip A and B
-            live_dist_a = max(0.0, current_odo - active_a_start_odo) if active_a_start_odo and current_odo > 0 else 0.0
-            live_dist_b = max(0.0, current_odo - active_b_start_odo) if active_b_start_odo and current_odo > 0 else 0.0
-
-            return {
-                "status": "ok",
-                "car_status": car_status,
-                "online": online_flag,
-                "odo": current_odo,
-                "battery": battery_pct_val,
-                "battery_kwh": battery_kwh,
-                "fuel_pct": fuel_val,
-                "volt12": volt12_val,
-                "min_tyre": min_tyre,
-                "dist_a": live_dist_a,
-                "dist_b": live_dist_b,
-                "msg": f"Telemetry active ({car_status})",
-            }
+        dists = {}
+        for t in VALID_TRIPS:
+            start_odo = active_odos.get(t)
+            dists[f"dist_{t.lower()}"] = (
+                max(0.0, current_odo - float(start_odo))
+                if start_odo is not None and current_odo > 0
+                else 0.0
+            )
 
         return {
-            "status": "empty_db", "car_status": "OFFLINE", "odo": 0.0,
-            "battery": 0.0, "battery_kwh": 0.0, "fuel_pct": 0.0,
-            "volt12": 0.0, "min_tyre": "--", "msg": "No database found",
-            "dist_a": 0.0, "dist_b": 0.0
+            "status": "ok",
+            "car_status": car_status,
+            "online": online_flag,
+            "odo": current_odo,
+            "battery": battery_pct_val,
+            "battery_kwh": battery_kwh,
+            "fuel_pct": fuel_val,
+            "volt12": volt12_val,
+            "min_tyre": tyre_raw if tyre_raw else "--",
+            **dists,
         }
     except Exception as e:
         print(f"Telemetry fetch error: {e}")
-        return {
-            "status": "error", "car_status": "OFFLINE", "odo": 0.0,
-            "battery": 0.0, "battery_kwh": 0.0, "fuel_pct": 0.0,
-            "volt12": 0.0, "min_tyre": "Error", "msg": str(e),
-            "dist_a": 0.0, "dist_b": 0.0
-        }
+        return {**empty, "status": "error", "min_tyre": "Error"}
 
 
 def calculate_trip_cost(distance, start_bat, end_bat, start_fuel, end_fuel, rates):
     if not distance or distance <= 0:
         return 0.0, 0.0
-
-    # Since start_bat and start_fuel already include any overnight/mid-trip additions 
-    # (updated upon trip completion), we just do direct subtraction:
     kwh_used = (start_bat or 0.0) - (end_bat or 0.0)
     elec_cost = kwh_used * rates["elec_price_per_kwh"]
-
     liters_used = max(0.0, (start_fuel or 0.0) - (end_fuel or 0.0))
     fuel_cost = liters_used * rates["fuel_price_per_l"]
-
     total_cost = elec_cost + fuel_cost
-    cost_per_km = total_cost / distance if distance > 0 else 0.0
+    return total_cost, total_cost / distance
 
-    return total_cost, cost_per_km
 
-last_online_state = None
-
-def sync_trip_a_online(db, prev_online, curr_online, telemetry_data):
-    """
-    State-based sync for Trip A:
-    - If car is awake/active (1 or 2) and no Trip A is active -> start Trip A.
-    - If car is off (0) and a Trip A is active -> complete Trip A.
-    Trip B remains manual.
-    """
-    if curr_online is None:
-        return
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    curr_odo = float(telemetry_data.get("odo") or 0.0)
-    curr_bat_kwh = (float(telemetry_data.get("battery") or 0.0) / 100.0) * TOTAL_BATTERY_KWH
-    curr_fuel_l = (float(telemetry_data.get("fuel_pct") or 0.0) / 100.0) * TOTAL_FUEL_LITERS
-
-    active_a = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-
-    # Car is ON (1 or 2) -> ensure Trip A is active (with 120s cooldown after last trip)
-    if curr_online in (1, 2) and not active_a:
-        recent = db.execute(
-            """
-            SELECT id FROM trips
-            WHERE trip_type = 'A'
-              AND datetime(end_time) >= datetime('now', 'localtime', '-120 seconds')
-            ORDER BY id DESC LIMIT 1
-            """
+def get_active_trips(db):
+    active = {}
+    for t in VALID_TRIPS:
+        row = db.execute(
+            "SELECT * FROM trips WHERE trip_type = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
+            (t,),
         ).fetchone()
-        if not recent:
-            db.execute(
-                """
-                INSERT INTO trips (
-                    trip_type, start_time, start_odo, start_battery, start_fuel, status
-                ) VALUES ('A', ?, ?, ?, ?, 'ACTIVE')
-                """,
-                (now_str, curr_odo, curr_bat_kwh, curr_fuel_l),
-            )
-            db.commit()
+        active[t] = dict(row) if row else None
+    return active
 
-    # Car is OFF (0) -> complete active Trip A
-    elif curr_online == 0 and active_a:
-        start_odo = float(active_a["start_odo"] or curr_odo)
-        distance = max(0.0, curr_odo - start_odo) if curr_odo > 0 else 0.0
+
+@app.route("/start/<trip_type>", methods=["POST"])
+def start_trip(trip_type):
+    trip_type = trip_type.upper()
+    if trip_type not in ("B", "C"):
+        return redirect(url_for("index", trip="A"))
+
+    db = get_db()
+    existing = db.execute(
+        "SELECT id FROM trips WHERE trip_type = ? AND status = 'ACTIVE' LIMIT 1",
+        (trip_type,),
+    ).fetchone()
+    if not existing:
+        telemetry = fetch_car_telemetry()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        curr_odo = float(telemetry.get("odo") or 0.0)
+        curr_bat_kwh = (float(telemetry.get("battery") or 0.0) / 100.0) * TOTAL_BATTERY_KWH
+        curr_fuel_l = (float(telemetry.get("fuel_pct") or 0.0) / 100.0) * TOTAL_FUEL_LITERS
         db.execute(
             """
-            UPDATE trips
-            SET end_time = ?,
-                end_odo = ?,
-                end_battery = ?,
-                end_fuel = ?,
-                distance = ?,
-                status = 'COMPLETED'
-            WHERE id = ?
+            INSERT INTO trips (
+                trip_type, start_time, start_odo, start_battery, start_fuel, status
+            ) VALUES (?, ?, ?, ?, ?, 'ACTIVE')
             """,
-            (now_str, curr_odo, curr_bat_kwh, curr_fuel_l, distance, active_a["id"]),
+            (trip_type, now_str, curr_odo, curr_bat_kwh, curr_fuel_l),
         )
         db.commit()
+    return redirect(url_for("index", trip=trip_type))
 
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PHEV Dual-Trip Tracker</title>
-    <!-- Include Chart.js CDN -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 16px; display: flex; justify-content: center; }
-        .container { width: 100%; max-width: 520px; }
-        .header-box { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 16px; }
-        h1 { font-size: 1.4rem; margin: 0; color: #fff; }
-        
-        /* LED Indicator Styles */
-        .led-indicator {
-            width: 12px;
-            height: 12px;
-            border-radius: 50%;
-            display: inline-block;
-            transition: background-color 0.3s ease, box-shadow 0.3s ease;
-        }
-        .led-ok { background-color: #2ecc71; box-shadow: 0 0 10px #2ecc71; }
-        .led-empty { background-color: #f1c40f; box-shadow: 0 0 10px #f1c40f; }
-        .led-error { background-color: #e74c3c; box-shadow: 0 0 10px #e74c3c; }
-        .sub-status-bar {
-            display: flex;
-            justify-content: center;
-            gap: 15px;
-            background: #1e1e1e;
-            padding: 8px;
-            border-radius: 8px;
-            margin-bottom: 16px;
-            font-size: 0.85rem;
-            color: #b0bec5;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
-        }
-        .sub-status-bar strong {
-            color: #4caf50;
-        }
-        .trips-grid { display: flex; gap: 12px; margin-bottom: 16px; }
-        .card { background: #1e1e1e; border-radius: 12px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); text-align: center; flex: 1; }
-        .card-title { font-size: 1.1rem; font-weight: bold; margin-bottom: 12px; color: #64b5f6; }
-        .btn { display: block; width: 100%; padding: 14px 8px; font-size: 1rem; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; color: white; }
-        .btn-start { background-color: #2e7d32; }
-        .btn-end { background-color: #c62828; }
-        .btn-save { background-color: #0288d1; margin-top: 10px; padding: 8px; font-size: 0.85rem; }
-        .status-text { font-size: 0.9rem; margin-bottom: 12px; color: #b0bec5; }
-        .stat-value { font-size: 1.1rem; font-weight: bold; color: #4caf50; margin-bottom: 2px; }
-        .stat-label { font-size: 0.75rem; color: #888; text-transform: uppercase; margin-bottom: 10px; }
-        
-        /* Efficiency Chart Card Styles */
-        .chart-card { background: #1e1e1e; border-radius: 12px; padding: 16px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); margin-bottom: 16px; text-align: center; }
-        .chart-container { 
-                position: relative;
-                height: 245px;
-                width: 100%;
-                overflow-x: auto;
-                overflow-y: hidden;
-                -webkit-overflow-scrolling: touch;
-                margin-top: 10px;
-        }
-        #efficiencyChart {
-            display: block;
-            max-width: none !important;
-
-        }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.8rem; }
-        th, td { padding: 8px 4px; text-align: left; border-bottom: 1px solid #2c2c2c; }
-        th { color: #888; font-weight: 600; }
-        .badge { display: inline-block; padding: 2px 6px; border-radius: 4px; font-weight: bold; font-size: 0.75rem; }
-        .badge-a { background: #1565c0; color: white; }
-        .badge-b { background: #6a1b9a; color: white; }
-        .cost-highlight { color: #4caf50; font-weight: bold; }
-        .rates-form { display: flex; gap: 10px; justify-content: space-between; text-align: left; margin-top: 8px; }
-        .rates-field { flex: 1; }
-        .rates-field label { display: block; font-size: 0.7rem; color: #aaa; margin-bottom: 2px; }
-        .rates-field input { width: 85%; padding: 6px; border-radius: 4px; border: 1px solid #333; background: #2a2a2a; color: #fff; font-size: 0.85rem; }
-        details summary { cursor: pointer; color: #bbb; font-size: 0.85rem; }
-        table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.75rem; }
-        th, td { padding: 8px 2px; text-align: center; border-bottom: 1px solid #2c2c2c; }
-        th { color: #888; font-weight: 600; font-size: 0.7rem; }
-        td:nth-child(2) { font-size: 0.7rem; color: #aaa; white-space: nowrap; } /* Prevents date breaking */
-        .card-active { border: 1px solid #2e7d32; box-shadow: 0 0 12px rgba(46, 125, 50, 0.25); }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="header-box">
-            <span id="led-status" class="led-indicator led-empty" title="Checking status..."></span>
-            <h1>🚗 Tiggo7 A/B Trip Tracker</h1>
-        </div>
-        <div class="sub-status-bar">
-            <span>⚡ 12V: <strong id="val-volt12">{{ "%.1f"|format(telemetry.volt12) }}V</strong></span>
-            <span>|</span>
-            <span>🛞 Tyre Min: <strong id="val-tyre">{{ telemetry.min_tyre }}</strong></span>
-        </div>
-        
-        <div class="trips-grid">
-            <!-- TRIP A CARD -->
-            <div class="card">
-                <div class="card-title">Trip A </div>
-                {% if active_a %}
-                    <div class="status-text">In Progress...</div>
-                    <div class="stat-value" id="timer-a">-- hr -- min</div>
-                    <div class="stat-label">Elapsed Time</div>
-                    <div class="stat-value" id="trip-a-mileage-value">{{ "%d"|format(active_a.live_dist|int) if active_a.live_dist > 0 else '0.0' }} km</div>
-                    <div class="stat-label">Active Mileage</div>
-                    <form action="{{ url_for('end_trip', trip_type='A') }}" method="POST">
-                        <button type="submit" class="btn btn-end">End Trip A</button>
-                    </form>
-                    
-                    <script>
-                        const startA = new Date("{{ active_a.start_time }}").getTime();
-                        function updateTripA() {
-                            const now = new Date().getTime();
-                            const diffMins = Math.floor((now - startA) / 60000);
-                            const days = Math.floor(diffMins / 1440);
-                            const hours = Math.floor((diffMins % 1440) / 60);
-                            const m = diffMins % 60;
-                
-                            if (days > 0) {
-                                document.getElementById('timer-a').innerText = `${days} D - ${hours} Hr`;
-                            } else {
-                                const h = Math.floor(diffMins / 60);
-                                document.getElementById('timer-a').innerText = `${h} hr ${m} min`;
-                            }
-                        }
-                        setInterval(updateTripA, 10000); updateTripA();
-                    </script>
-                {% else %}
-                    <div class="status-text">Ready</div>
-                    <form action="{{ url_for('start_trip', trip_type='A') }}" method="POST">
-                        <button type="submit" class="btn btn-start">Start Trip A</button>
-                    </form>
-                {% endif %}
-            </div>
-
-            <!-- TRIP B CARD -->
-            <div class="card">
-                <div class="card-title">Trip B </div>
-                {% if active_b %}
-                    <div class="status-text">In Progress...</div>
-                    <div class="stat-value" id="timer-b">-- hr -- min</div>
-                    <div class="stat-label">Elapsed Time</div>
-                    <div class="stat-value" id="trip-b-mileage-value">{{ "%d"|format(active_b.live_dist|int) if active_b.live_dist > 0 else '0.0' }} km</div>
-                    <div class="stat-label">Active Mileage</div>
-                    <form action="{{ url_for('end_trip', trip_type='B') }}" method="POST">
-                        <button type="submit" class="btn btn-end">End Trip B</button>
-                    </form>
-                    <script>
-                        const startB = new Date("{{ active_b.start_time }}").getTime();
-                        function updateTripB() {
-                            const now = new Date().getTime();
-                            const diffMins = Math.floor((now - startB) / 60000);
-                            const days = Math.floor(diffMins / 1440);
-                            const hours = Math.floor((diffMins % 1440) / 60);
-                            const m = diffMins % 60;
-                
-                            if (days > 0) {
-                                document.getElementById('timer-b').innerText = `${days} D - ${hours} Hr`;
-                            } else {
-                                const h = Math.floor(diffMins / 60);
-                                document.getElementById('timer-b').innerText = `${h} hr ${m} min`;
-                            }
-                        }
-                        setInterval(updateTripB, 10000); updateTripB();
-                    </script>
-                {% else %}
-                    <div class="status-text">Ready</div>
-                    <form action="{{ url_for('start_trip', trip_type='B') }}" method="POST">
-                        <button type="submit" class="btn btn-start">Start Trip B</button>
-                    </form>
-                {% endif %}
-            </div>
-        </div>
-
-        <!-- EFFICIENCY TREND CHART CARD WITH TRIP & INTERVAL SELECTORS -->
-        <div class="chart-card">
-            <div class="card-title" style="margin-bottom: 4px;">Efficiency Trend</div>
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; padding: 0 10px;">
-                <!-- Trip Toggle Buttons -->
-                <div style="display: flex; gap: 4px;">
-                    <button id="btnTripA" onclick="selectTrip('A')" style="background: #2a2a2a; color: #4CAF50; border: 1px solid #4CAF50; border-radius: 4px; padding: 2px 8px; font-size: 0.75rem; cursor: pointer;">Trip A</button>
-                    <button id="btnTripB" onclick="selectTrip('B')" style="background: #2a2a2a; color: #888; border: 1px solid #444; border-radius: 4px; padding: 2px 8px; font-size: 0.75rem; cursor: pointer;">Trip B</button>
-                </div>
-                <!-- Interval Selector -->
-                <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 4px; padding: 2px 6px; font-size: 0.75rem;">
-                    <option value="900">15 Mins</option>
-                    <option value="1800" selected>30 Mins</option>
-                    <option value="3600">60 Mins</option>
-                    <option value="86400">1 Day</option>                    
-                </select>
-            </div>
-            <div class="chart-container">
-                <canvas id="efficiencyChart"></canvas>
-            </div>
-        </div>
-
-        <!-- SETTINGS & HISTORY CARD -->
-        <div class="card" style="text-align: left;">
-            <details style="margin-bottom: 12px;">
-                <summary>⚙️ Tariff & Price Settings</summary>
-                <form action="{{ url_for('update_rates') }}" method="POST">
-                    <div class="rates-form">
-                        <div class="rates-field">
-                            <label>Fuel (RM/L)</label>
-                            <input type="number" step="0.01" name="fuel_price_per_l" value="{{ rates.fuel_price_per_l }}">
-                        </div>
-                        <div class="rates-field">
-                            <label>Elec (RM/kWh)</label>
-                            <input type="number" step="0.01" name="elec_price_per_kwh" value="{{ rates.elec_price_per_kwh }}">
-                        </div>
-                    </div>
-                    <button type="submit" class="btn btn-save">Save Rates</button>
-                </form>
-            </details>
-
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px;">
-                <h3 style="margin: 0; font-size: 1.05rem; color: #fff;">Trip History</h3>
-                <div class="history-filter" style="display: flex; gap: 6px;">
-                    <a href="/?trip=ALL" class="btn {{ 'active' if selected_trip == 'ALL' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">All</a>
-                    <a href="/?trip=A" class="btn {{ 'active' if selected_trip == 'A' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">Trip A</a>
-                    <a href="/?trip=B" class="btn {{ 'active' if selected_trip == 'B' else '' }}" style="padding: 3px 8px; font-size: 0.8rem;">Trip B</a>
-                </div>
-            </div>
-            
-              <table class="history-table">
-                  <thead>
-                      <tr>
-                          <th>Trip</th>
-                          <th>Date & Time</th>
-                          <th>Dist km</th>
-                          <th>Bat kWh</th>
-                          <th>Fuel L</th>
-                          <th>Total Cost</th>
-                          <th>Cost/ 100km</th>
-                      </tr>
-                  </thead>
-                  <tbody>
-                    {% for item in completed_trips %}
-                    <tr>
-                        <td><span class="badge {{ 'badge-a' if item.trip.trip_type == 'A' else 'badge-b' }}">{{ item.trip.trip_type }}</span></td>
-                        <td>{{ item.trip.end_time[5:16] }}</td> <!-- Strips year (first 5 chars) and seconds (last 3 chars) -->
-                        <td>{{ "%.0f"|format(item.trip.distance) }}</td>
-                        <td>{{ "%.2f"|format(item.batt_used) }}</td>
-                        <td>{{ "%.1f"|format(item.fuel_used) }}</td>
-                        <td class="cost-highlight">RM {{ "%.2f"|format(item.total_cost) }}</td>
-                        <td>RM {{ "%.2f"|format(item.cost_per_100km) }}</td>
-                    </tr>
-                    {% endfor %}
-                 </tbody>
-              </table>
-        </div>
-    </div>
-
-    <script>
-        // Initialize Chart.js Bar Chart
-        const ctx = document.getElementById('efficiencyChart').getContext('2d');
-        const efficiencyChart = new Chart(ctx, {
-            type: 'bar',
-            data: {
-                labels: [],
-                datasets: [{
-                    label: 'RM / 100km',
-                    data: [],
-                    backgroundColor: 'rgba(76, 175, 80, 0.6)',
-                    borderColor: 'rgba(76, 175, 80, 1)',
-                    borderWidth: 1,
-                    borderRadius: 4,
-                    barPercentage: 0.75,
-                    categoryPercentage: 0.85       
-                }]
-            },
-            options: {
-                responsive: false,
-                maintainAspectRatio: false,
-                animation: false,
-                plugins: {
-                    legend: { display: false }
-                },
-                scales: {
-                    y: {
-                        beginAtZero: true,
-                        grid: { color: '#2c2c2c' },
-                        ticks: { color: '#aaa', font: { size: 10 } },
-                        title: { display: false }
-                    },
-                    x: {
-                        grid: { display: false },
-                        ticks: { 
-                          color: '#aaa', 
-                          font: { size: 10 },
-                          autoSkip: true,
-                          autoSkipPadding: 14,
-                          maxRotation: 45,
-                          minRotation: 0
-                        }
-                    }
-                }
-            }
-        });
-
-        let currentTripId = 'A';
-        
-        function selectTrip(tripLetter) {
-            currentTripId = tripLetter;
-            
-            // Update button styles to show active state
-            const btnA = document.getElementById('btnTripA');
-            const btnB = document.getElementById('btnTripB');
-            if (tripLetter === 'A') {
-                btnA.style.color = '#4CAF50'; btnA.style.borderColor = '#4CAF50';
-                btnB.style.color = '#888'; btnB.style.borderColor = '#444';
-            } else {
-                btnB.style.color = '#4CAF50'; btnB.style.borderColor = '#4CAF50';
-                btnA.style.color = '#888'; btnA.style.borderColor = '#444';
-            }
-            
-            updateEfficiencyChart();
-        }
-        
-        async function updateEfficiencyChart() {
-            try {
-                const interval = document.getElementById('intervalSelector').value;
-                const response = await fetch(`/api/efficiency-trend?trip=${currentTripId}&interval=${interval}`);
-                const data = await response.json();
-        
-                const labels = data.labels || [];
-                const efficiency = data.efficiency || [];
-        
-                const container = document.querySelector('.chart-container');
-                const minBarSlotPx = 40; // >= 36px per bar slot
-                const chartHeight = 230;
-                const totalWidth = Math.max(container.clientWidth, labels.length * minBarSlotPx);
-        
-                efficiencyChart.data.labels = labels;
-                efficiencyChart.data.datasets[0].data = efficiency;
-                efficiencyChart.resize(totalWidth, chartHeight);
-                efficiencyChart.update();
-        
-                container.scrollLeft = container.scrollWidth;
-            } catch (err) {
-                console.error("Error updating efficiency chart:", err);
-            }
-        }
-
-        // Initial fetch on page load
-        updateEfficiencyChart();
-        
-        // Refresh efficiency chart every 5 minutes (300,000 ms)
-        setInterval(updateEfficiencyChart, 300000);
-
-        // General status & telemetry ticker
-        let lastTripAActive = {{ 'true' if active_a else 'false' }};
-        
-        function checkTelemetryStatus() {
-            fetch('/api/telemetry_status')
-                .then(response => {
-                    if (!response.ok) throw new Error('HTTP ' + response.status);
-                    return response.json();
-                })
-                .then(data => {
-                    if (typeof data.trip_a_active === 'boolean' && data.trip_a_active !== lastTripAActive) {
-                        lastTripAActive = data.trip_a_active;
-                        window.location.reload();
-                        return;
-                    }
-        
-                    const led = document.getElementById('led-status');
-                    if (led) {
-                        led.className = 'led-indicator';
-                        if (data.car_status === 'ACTIVE') {
-                            led.classList.add('led-ok');
-                            led.title = "Car Status: ACTIVE (Moving / Awake)";
-                        } else if (data.car_status === 'PARKED') {
-                            led.classList.add('led-empty');
-                            led.title = "Car Status: PARKED (Idle / Engine On)";
-                        } else {
-                            led.classList.add('led-error');
-                            led.title = "Car Status: OFFLINE / Dark";
-                        }
-                    }
-        
-                    const voltEl = document.getElementById('val-volt12');
-                    if (voltEl && data.volt12 !== undefined) {
-                        voltEl.innerText = Number(data.volt12).toFixed(1) + 'V';
-                    }
-        
-                    const tyreEl = document.getElementById('val-tyre');
-                    if (tyreEl && data.min_tyre !== undefined) {
-                        tyreEl.innerText = data.min_tyre;
-                    }
-        
-                    if (data.dist_a !== undefined) {
-                        const distAEl = document.getElementById('trip-a-mileage-value');
-                        if (distAEl) {
-                            distAEl.innerText = Number(data.dist_a).toFixed(0) + ' km';
-                        }
-                    }
-        
-                    if (data.dist_b !== undefined) {
-                        const distBEl = document.getElementById('trip-b-mileage-value');
-                        if (distBEl) {
-                            distBEl.innerText = Number(data.dist_b).toFixed(0) + ' km';
-                        }
-                    }
-                })
-                .catch(err => {
-                    const led = document.getElementById('led-status');
-                    if (led) {
-                        led.className = 'led-indicator led-error';
-                        led.title = "Server Connection Failed";
-                    }
-                    console.error("Failed to fetch live telemetry:", err);
-                });
-        }
-        
-        checkTelemetryStatus();
-        setInterval(checkTelemetryStatus, 10000);
-    </script>
-</body>
-</html>
-"""
-
-
-@app.route("/")
-def index():
-    rates = load_rates()
-    db = get_db()  # Connected to trips.db
-
-    selected_trip = (request.args.get("trip") or "ALL").upper()
-    if selected_trip not in ("ALL", "A", "B"):
-        selected_trip = "ALL"
-
-    active_a = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-    active_b = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'B' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-
-    start_odo_a = active_a["start_odo"] if active_a else None
-    start_odo_b = active_b["start_odo"] if active_b else None
-
-    current_telemetry = fetch_car_telemetry(start_odo_a, start_odo_b)
-    global last_online_state
-    curr_online = current_telemetry.get("online")
-    if curr_online is not None:
-        if last_online_state is not None:
-            sync_trip_a_online(db, last_online_state, curr_online, current_telemetry)
-        last_online_state = curr_online
-    active_a = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-    start_odo_a = active_a["start_odo"] if active_a else None
-    if start_odo_a is not None and current_telemetry.get("odo", 0.0) > 0:
-        current_telemetry["dist_a"] = max(0.0, current_telemetry["odo"] - start_odo_a)
-    else:
-        current_telemetry["dist_a"] = 0.0
-
-    active_a_dict = dict(active_a) if active_a else None
-    if active_a_dict:
-        active_a_dict["live_dist"] = current_telemetry["dist_a"]
-
-    active_b_dict = dict(active_b) if active_b else None
-    if active_b_dict:
-        active_b_dict["live_dist"] = current_telemetry["dist_b"]
-
-    if selected_trip in ("A", "B"):
-        raw_completed = db.execute(
-            """
-            SELECT * FROM trips
-            WHERE status = 'COMPLETED' AND trip_type = ?
-            ORDER BY id DESC
-            LIMIT 10
-            """,
-            (selected_trip,),
-        ).fetchall()
-    else:
-        raw_completed = db.execute(
-            """
-            SELECT * FROM trips
-            WHERE status = 'COMPLETED'
-            ORDER BY id DESC
-            LIMIT 10
-            """
-        ).fetchall()
-
-    completed_trips = []
-
-    for trip in raw_completed:
-        kwh_added = 0.0
-        fuel_added = 0.0
-
-        db_path = DB if DB else "carlinko.db"
-        if os.path.exists(db_path):
-            try:
-                with sqlite3.connect(db_path, timeout=5.0) as cl_conn:
-                    cl_cursor = cl_conn.cursor()
-                    cl_cursor.execute(
-                        "SELECT SUM(kwh_added) FROM charging_logs WHERE ts BETWEEN ? AND ?",
-                        (trip["start_time"], trip["end_time"])
-                    )
-                    res_kwh = cl_cursor.fetchone()[0]
-                    kwh_added = res_kwh if res_kwh else 0.0
-
-                    cl_cursor.execute(
-                        "SELECT SUM(liters_added) FROM fuel_logs WHERE ts BETWEEN ? AND ?",
-                        (trip["start_time"], trip["end_time"])
-                    )
-                    res_liters = cl_cursor.fetchone()[0]
-                    fuel_added = res_liters if res_liters else 0.0
-            except Exception:
-                pass
-
-        total_cost, cost_per_km = calculate_trip_cost(
-            trip["distance"],
-            trip["start_battery"],
-            trip["end_battery"],
-            trip["start_fuel"],
-            trip["end_fuel"],
-            rates,
-        )
-        cost_per_100km = cost_per_km * 100.0
-
-        total_start_batt = trip["start_battery"] + kwh_added
-        batt_used_kwh = total_start_batt - trip["end_battery"]
-
-        total_start_fuel = trip["start_fuel"] + fuel_added
-        fuel_used_l = max(0.0, total_start_fuel - trip["end_fuel"])
-
-        completed_trips.append({
-            "trip": trip,
-            "total_cost": total_cost,
-            "cost_per_100km": cost_per_100km,
-            "batt_used": batt_used_kwh,
-            "fuel_used": fuel_used_l
-        })
-
-    return render_template_string(
-        HTML_TEMPLATE,
-        active_a=active_a_dict,
-        active_b=active_b_dict,
-        completed_trips=completed_trips,
-        selected_trip=selected_trip,
-        rates=rates,
-        telemetry=current_telemetry,
-    )
-
-@app.route("/api/telemetry_status", methods=["GET"])
-def telemetry_status_endpoint():
-    global last_online_state
-    db = get_db()
-
-    active_a = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-    active_b = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'B' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-
-    start_odo_a = active_a["start_odo"] if active_a else None
-    start_odo_b = active_b["start_odo"] if active_b else None
-
-    data = fetch_car_telemetry(start_odo_a, start_odo_b)
-
-    curr_online = data.get("online")
-    if curr_online is not None:
-        if last_online_state is not None:
-            sync_trip_a_online(db, last_online_state, curr_online, data)
-        last_online_state = curr_online
-
-    active_a = db.execute(
-        "SELECT * FROM trips WHERE trip_type = 'A' AND status = 'ACTIVE' LIMIT 1"
-    ).fetchone()
-    start_odo_a = active_a["start_odo"] if active_a else None
-    if start_odo_a is not None and (data.get("odo") or 0.0) > 0:
-        data["dist_a"] = max(0.0, float(data["odo"]) - float(start_odo_a))
-    else:
-        data["dist_a"] = 0.0
-      
-    data["trip_a_active"] = active_a is not None
-    return jsonify(data)
-
-@app.route('/api/efficiency-trend')
-def get_efficiency_trend():
-    rates = load_rates()
-    db = get_db()
-
-    target_trip = request.args.get('trip', 'A').upper()
-    if target_trip not in ('A', 'B'):
-        target_trip = 'A'
-
-    try:
-        bucket_seconds = int(request.args.get('interval', 1800))
-        if bucket_seconds <= 0:
-            bucket_seconds = 1800
-    except ValueError:
-        bucket_seconds = 1800
-
-    trip = db.execute(
-        """
-        SELECT start_time, end_time, start_odo, start_battery, start_fuel
-        FROM trips
-        WHERE trip_type = ?
-        ORDER BY id DESC
-        LIMIT 1
-        """,
-        (target_trip,)
-    ).fetchone()
-
-    if not trip or not trip["start_time"]:
-        return jsonify({"labels": [], "efficiency": []})
-
-    trip_start_ts = int(datetime.strptime(trip["start_time"], "%Y-%m-%d %H:%M:%S").timestamp())
-    trip_end_ts = (
-        int(datetime.strptime(trip["end_time"], "%Y-%m-%d %H:%M:%S").timestamp())
-        if trip["end_time"] else int(time.time())
-    )
-
-    labels = []
-    efficiency_data = []
-
-    db_path = DB if DB else "carlinko.db"
-    if os.path.exists(db_path):
-        try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
-                cursor = conn.cursor()
-
-                query = f"""
-                    SELECT
-                        ((ts - ?) / {bucket_seconds}) AS bin_index,
-                        MAX(ts) AS end_ts
-                    FROM telemetry
-                    WHERE ts >= ? AND ts <= ?
-                    GROUP BY bin_index
-                    ORDER BY bin_index ASC
-                """
-                cursor.execute(query, (trip_start_ts, trip_start_ts, trip_end_ts))
-                buckets = cursor.fetchall()
-
-                prev_ts = trip_start_ts
-                prev_odo = float(trip["start_odo"] or 0.0)
-                prev_batt_kwh = float(trip["start_battery"] or 0.0)
-                prev_fuel_l = float(trip["start_fuel"] or 0.0)
-
-                for bin_index, end_ts in buckets:
-                    cursor.execute(
-                        "SELECT odo_guess, battery, fuel_pct FROM telemetry WHERE ts = ?",
-                        (end_ts,)
-                    )
-                    row = cursor.fetchone()
-                    if not row:
-                        continue
-
-                    raw_odo, curr_batt_pct, curr_fuel_pct = row
-                    curr_odo = float(raw_odo) if raw_odo is not None else prev_odo
-                    curr_batt_kwh = ((float(curr_batt_pct or 0.0)) / 100.0) * TOTAL_BATTERY_KWH
-                    curr_fuel_l = ((float(curr_fuel_pct or 0.0)) / 100.0) * TOTAL_FUEL_LITERS
-
-                    start_dt_str = datetime.fromtimestamp(prev_ts).strftime("%Y-%m-%d %H:%M:%S")
-                    end_dt_str = datetime.fromtimestamp(end_ts).strftime("%Y-%m-%d %H:%M:%S")
-
-                    kwh_added = 0.0
-                    fuel_added = 0.0
-                    try:
-                        cursor.execute(
-                            "SELECT COALESCE(SUM(kwh_added), 0.0) FROM charging_logs WHERE ts > ? AND ts <= ?",
-                            (start_dt_str, end_dt_str)
-                        )
-                        kwh_added = float(cursor.fetchone()[0] or 0.0)
-
-                        cursor.execute(
-                            "SELECT COALESCE(SUM(liters_added), 0.0) FROM fuel_logs WHERE ts > ? AND ts <= ?",
-                            (start_dt_str, end_dt_str)
-                        )
-                        fuel_added = float(cursor.fetchone()[0] or 0.0)
-                    except Exception:
-                        pass
-
-                    dist_km = max(0.0, curr_odo - prev_odo)
-                    elec_used = max(0.0, (prev_batt_kwh + kwh_added) - curr_batt_kwh)
-                    fuel_used = max(0.0, (prev_fuel_l + fuel_added) - curr_fuel_l)
-
-                    cost_rm = (fuel_used * rates["fuel_price_per_l"]) + (elec_used * rates["elec_price_per_kwh"])
-                    rm_per_100km = round((cost_rm / dist_km) * 100.0, 2) if dist_km > 0 else 0.0
-
-                    # Always advance running state so the next active bucket has accurate deltas
-                    prev_ts = end_ts
-                    prev_odo = curr_odo
-                    prev_batt_kwh = curr_batt_kwh
-                    prev_fuel_l = curr_fuel_l
-
-                    # Skip empty/parked intervals with no movement or zero cost
-                    if dist_km <= 0 or rm_per_100km <= 0:
-                        continue
-                  
-                    bin_start_dt = datetime.fromtimestamp(trip_start_ts + (bin_index * bucket_seconds))
-                    if bucket_seconds == 86400:
-                        time_label = bin_start_dt.strftime("%m-%d")
-                    elif bucket_seconds >= 3600:
-                        time_label = bin_start_dt.strftime("%m-%d %H:%M")
-                    else:
-                        time_label = bin_start_dt.strftime("%H:%M")
-                      
-                    labels.append(time_label)
-                    efficiency_data.append(rm_per_100km)
-
-                    prev_ts = end_ts
-                    prev_odo = curr_odo
-                    prev_batt_kwh = curr_batt_kwh
-                    prev_fuel_l = curr_fuel_l
-
-        except Exception as e:
-            print(f"Efficiency trend error: {e}")
-
-    return jsonify({
-        "labels": labels,
-        "efficiency": efficiency_data
-    })
-
-@app.route("/start_trip/<trip_type>", methods=["POST"])
-def start_trip(trip_type):
-  data = fetch_car_telemetry()
-  odo, batt_kwh, fuel_liters = convert_to_units(data)
-  
-  db = get_db()
-  db.execute(
-      """
-        INSERT INTO trips (trip_type, start_time, start_odo, start_battery, start_fuel, status)
-        VALUES (?, ?, ?, ?, ?, 'ACTIVE')
-    """,
-      [
-          trip_type,
-          datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-          odo,
-          batt_kwh,
-          fuel_liters,
-      ],
-  )
-  db.commit()
-  return redirect(url_for("index"))
 
 @app.route("/end_trip/<trip_type>", methods=["POST"])
 def end_trip(trip_type):
-    data = fetch_car_telemetry()
+    trip_type = trip_type.upper()
+    if trip_type not in ("B", "C"):
+        return redirect(url_for("index", trip="A"))
+
+    telemetry = fetch_car_telemetry()
     db = get_db()
     active_trip = db.execute(
-        "SELECT * FROM trips WHERE trip_type = ? AND status = 'ACTIVE' LIMIT 1",
-        [trip_type],
+        "SELECT * FROM trips WHERE trip_type = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
+        (trip_type,),
     ).fetchone()
 
     if active_trip:
         end_time_dt = datetime.now()
         end_time_str = end_time_dt.strftime("%Y-%m-%d %H:%M:%S")
-        
-        current_odo = data.get("odo", 0.0)
-        end_odo = current_odo if current_odo > 0 else active_trip["start_odo"]
-        if end_odo < active_trip["start_odo"]:
-            end_odo = active_trip["start_odo"]
-            
-        distance = end_odo - active_trip["start_odo"]
 
-        # Convert percentages to kWh (18.3 kWh total) and Liters (60L tank)
-        end_battery_kwh = (data.get("battery", 0.0) / 100.0) * TOTAL_BATTERY_KWH
-        end_fuel_liters = (data.get("fuel_pct", 0.0) / 100.0) * TOTAL_FUEL_LITERS
-        
-        # --- QUERY LOGS FOR TOTAL ADDITIONS FROM carlinko.db (using DB variable) ---
-        total_kwh_added = 0.0
-        total_fuel_added = 0.0
-        
-        try:
-            import time
-            from datetime import datetime as dt
-            start_epoch = int(dt.strptime(active_trip["start_time"], "%Y-%m-%d %H:%M:%S").timestamp())
-            end_epoch = int(end_time_dt.timestamp())
+        start_odo = float(active_trip["start_odo"] or 0.0)
+        current_odo = float(telemetry.get("odo") or 0.0)
+        end_odo = current_odo if current_odo > 0 else start_odo
+        if end_odo < start_odo:
+            end_odo = start_odo
+        distance = end_odo - start_odo
 
-            db_path = DB if DB else "carlinko.db"
-            if os.path.exists(db_path):
-                with sqlite3.connect(db_path) as log_conn:
-                    log_cursor = log_conn.cursor()
-                    
-                    # Check if tables exist first to prevent crashes
-                    tables = [row[0] for row in log_cursor.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-                    
-                    if "charging_logs" in tables:
-                        kwh_added_res = log_cursor.execute(
-                            "SELECT SUM(kwh_added) FROM charging_logs WHERE ts BETWEEN ? AND ?",
-                            [start_epoch, end_epoch]
-                        ).fetchone()
-                        if kwh_added_res and kwh_added_res[0]:
-                            total_kwh_added = kwh_added_res[0]
+        end_battery_kwh = (float(telemetry.get("battery") or 0.0) / 100.0) * TOTAL_BATTERY_KWH
+        end_fuel_liters = (float(telemetry.get("fuel_pct") or 0.0) / 100.0) * TOTAL_FUEL_LITERS
 
-                    if "fuel_logs" in tables:
-                        fuel_added_res = log_cursor.execute(
-                            "SELECT SUM(liters_added) FROM fuel_logs WHERE ts BETWEEN ? AND ?",
-                            [start_epoch, end_epoch]
-                        ).fetchone()
-                        if fuel_added_res and fuel_added_res[0]:
-                            total_fuel_added = fuel_added_res[0]
-                    
-        except Exception as e:
-            print(f"Log summation warning (defaulting to 0): {e}")
-        # --------------------------------------------------------------------------
         if distance > 1:
+            total_kwh_added, total_fuel_added = sum_mid_trip_topups(
+                active_trip["start_time"], end_time_dt
+            )
             db.execute(
                 """
-                    UPDATE trips 
-                    SET end_time = ?, 
-                        end_odo = ?, 
-                        end_battery = ?, 
-                        end_fuel = ?, 
-                        distance = ?, 
-                        start_battery = start_battery + ?,
-                        start_fuel = start_fuel + ?,
-                        status = 'COMPLETED'
-                    WHERE id = ?
+                UPDATE trips
+                SET end_time = ?,
+                    end_odo = ?,
+                    end_battery = ?,
+                    end_fuel = ?,
+                    distance = ?,
+                    start_battery = start_battery + ?,
+                    start_fuel = start_fuel + ?,
+                    status = 'COMPLETED'
+                WHERE id = ?
                 """,
-                [
+                (
                     end_time_str,
                     end_odo,
                     end_battery_kwh,
@@ -1093,36 +328,445 @@ def end_trip(trip_type):
                     total_kwh_added,
                     total_fuel_added,
                     active_trip["id"],
-                ],
+                ),
             )
         else:
             db.execute(
-              """
-                 DELETE from trips
-                 WHERE id = ? AND status = 'ACTIVE'
-              """,
-              [active_trip["id"]],
-            ) 
+                "DELETE FROM trips WHERE id = ? AND status = 'ACTIVE'",
+                (active_trip["id"],),
+            )
         db.commit()
 
-    return redirect(url_for("index"))
+    return redirect(url_for("index", trip=trip_type))
 
-@app.route("/update_rates", methods=["POST"])
+
+@app.route("/rates", methods=["POST"])
 def update_rates():
-  rates = load_rates()
-  try:
-    rates["fuel_price_per_l"] = float(
-        request.form.get("fuel_price_per_l", rates["fuel_price_per_l"])
-    )
-    rates["elec_price_per_kwh"] = float(
-        request.form.get("elec_price_per_kwh", rates["elec_price_per_kwh"])
-    )
-    save_rates(rates)
-  except ValueError:
-    pass
-  return redirect(url_for("index"))
+    rates = load_rates()
+    try:
+        rates["fuel_price_per_l"] = float(request.form.get("fuel_price_per_l", rates["fuel_price_per_l"]))
+        rates["elec_price_per_kwh"] = float(request.form.get("elec_price_per_kwh", rates["elec_price_per_kwh"]))
+        save_rates(rates)
+    except (TypeError, ValueError) as e:
+        print(f"Invalid rate input: {e}")
+    return redirect(url_for("index", trip=(request.args.get("trip") or "A").upper()))
 
+
+@app.route("/api/telemetry_status")
+def api_telemetry_status():
+    db = get_db()
+    active_map = get_active_trips(db)
+    active_odos = {t: (active_map[t]["start_odo"] if active_map[t] else None) for t in VALID_TRIPS}
+    data = fetch_car_telemetry(active_odos)
+    data["trip_a_active"] = active_map["A"] is not None
+    data["trip_b_active"] = active_map["B"] is not None
+    data["trip_c_active"] = active_map["C"] is not None
+    return jsonify(data)
+
+
+@app.route("/api/efficiency-trend")
+def api_efficiency_trend():
+    trip_type = (request.args.get("trip") or "A").upper()
+    if trip_type not in VALID_TRIPS:
+        trip_type = "A"
+    try:
+        interval = max(60, int(request.args.get("interval") or 1800))
+    except ValueError:
+        interval = 1800
+
+    rates = load_rates()
+    db = get_db()
+    rows = db.execute(
+        """
+        SELECT end_time, distance, start_battery, end_battery, start_fuel, end_fuel
+        FROM trips
+        WHERE status = 'COMPLETED' AND trip_type = ? AND end_time IS NOT NULL AND distance > 0
+        ORDER BY end_time ASC
+        """,
+        (trip_type,),
+    ).fetchall()
+
+    buckets = {}
+    for r in rows:
+        try:
+            ts = int(datetime.strptime(r["end_time"], "%Y-%m-%d %H:%M:%S").timestamp())
+        except Exception:
+            continue
+        bucket = (ts // interval) * interval
+        cost, _ = calculate_trip_cost(
+            r["distance"], r["start_battery"], r["end_battery"], r["start_fuel"], r["end_fuel"], rates
+        )
+        entry = buckets.setdefault(bucket, {"cost": 0.0, "dist": 0.0})
+        entry["cost"] += cost
+        entry["dist"] += float(r["distance"] or 0.0)
+
+    labels, efficiency = [], []
+    for bucket in sorted(buckets.keys()):
+        dist = buckets[bucket]["dist"]
+        if dist > 0:
+            val = round((buckets[bucket]["cost"] / dist) * 100.0, 2)
+            if val > 0:
+                fmt = "%m-%d" if interval >= 86400 else "%m-%d %H:%M"
+                labels.append(time.strftime(fmt, time.localtime(bucket)))
+                efficiency.append(val)
+
+    return jsonify({"labels": labels, "efficiency": efficiency})
+
+
+@app.route("/")
+def index():
+    rates = load_rates()
+    db = get_db()
+
+    selected_trip = (request.args.get("trip") or "A").upper()
+    if selected_trip not in ("ALL", "A", "B", "C"):
+        selected_trip = "A"
+
+    active_map = get_active_trips(db)
+    active_odos = {t: (active_map[t]["start_odo"] if active_map[t] else None) for t in VALID_TRIPS}
+    telemetry = fetch_car_telemetry(active_odos)
+
+    for t in VALID_TRIPS:
+        if active_map[t]:
+            active_map[t]["live_dist"] = telemetry[f"dist_{t.lower()}"]
+
+    if selected_trip == "ALL":
+        rows = db.execute(
+            "SELECT * FROM trips WHERE status = 'COMPLETED' ORDER BY id DESC LIMIT 25"
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM trips WHERE status = 'COMPLETED' AND trip_type = ? ORDER BY id DESC LIMIT 25",
+            (selected_trip,),
+        ).fetchall()
+
+    completed_trips = []
+    for r in rows:
+        trip = dict(r)
+        batt_used = max(0.0, (trip["start_battery"] or 0.0) - (trip["end_battery"] or 0.0))
+        fuel_used = max(0.0, (trip["start_fuel"] or 0.0) - (trip["end_fuel"] or 0.0))
+        total_cost, cost_per_km = calculate_trip_cost(
+            trip["distance"], trip["start_battery"], trip["end_battery"], trip["start_fuel"], trip["end_fuel"], rates
+        )
+        completed_trips.append(
+            {
+                "trip": trip,
+                "batt_used": batt_used,
+                "fuel_used": fuel_used,
+                "total_cost": total_cost,
+                "cost_per_100km": cost_per_km * 100.0,
+            }
+        )
+
+    initial_track = selected_trip if selected_trip in VALID_TRIPS else "A"
+    return render_template_string(
+        SWIPE_HTML_TEMPLATE,
+        telemetry=telemetry,
+        active_map=active_map,
+        completed_trips=completed_trips,
+        rates=rates,
+        selected_trip=selected_trip,
+        initial_track=initial_track,
+    )
+
+
+SWIPE_HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tiggo7 Trip Tracker</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 14px; display: flex; justify-content: center; }
+    .container { width: 100%; max-width: 500px; }
+    .header-box { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 12px; }
+    h1 { font-size: 1.25rem; margin: 0; color: #fff; }
+    .led-indicator { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+    .led-ok { background: #2ecc71; box-shadow: 0 0 10px #2ecc71; }
+    .led-empty { background: #f1c40f; box-shadow: 0 0 10px #f1c40f; }
+    .led-error { background: #e74c3c; box-shadow: 0 0 10px #e74c3c; }
+    .sub-status-bar { display: flex; justify-content: center; gap: 12px; background: #1e1e1e; padding: 10px; border-radius: 10px; margin-bottom: 14px; font-size: 0.9rem; }
+    .sub-status-bar strong { color: #4caf50; }
+    .card { background: #1e1e1e; border-radius: 12px; padding: 16px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
+    .current-trip-card { touch-action: pan-y; user-select: none; }
+    .trip-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .nav-btn { background: transparent; border: none; color: #00b0ff; font-size: 1.6rem; cursor: pointer; padding: 4px 10px; }
+    .trip-title { font-size: 1.2rem; font-weight: 700; color: #00b0ff; }
+    .pill-row { display: flex; justify-content: center; gap: 8px; margin-bottom: 12px; }
+    .pill { border: 1px solid #444; background: #262626; color: #aaa; border-radius: 999px; padding: 4px 12px; font-size: 0.8rem; cursor: pointer; }
+    .pill.active { border-color: #00b0ff; color: #fff; background: #0d3b54; }
+    .metric-box { border: 2px solid #00b0ff; border-radius: 8px; padding: 12px; text-align: center; margin-bottom: 10px; }
+    .metric-value { font-size: 1.35rem; font-weight: 700; color: #fff; }
+    .metric-label { font-size: 0.75rem; color: #90a4ae; text-transform: uppercase; margin-top: 2px; }
+    .btn { display: block; width: 100%; padding: 13px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; color: #fff; cursor: pointer; text-decoration: none; text-align: center; box-sizing: border-box; }
+    .btn-start { background: #2e7d32; }
+    .btn-end { background: #c62828; }
+    .btn-save { background: #0288d1; margin-top: 10px; padding: 9px; font-size: 0.9rem; }
+    .auto-note { text-align: center; font-size: 0.85rem; color: #81c784; padding: 8px 0; }
+    .chart-container { position: relative; height: 235px; width: 100%; overflow-x: auto; overflow-y: hidden; padding-left: 8px; box-sizing: border-box; }
+    .rates-form { display: flex; gap: 10px; margin-top: 8px; }
+    .rates-field { flex: 1; }
+    .rates-field label { display: block; font-size: 0.75rem; color: #aaa; margin-bottom: 3px; }
+    .rates-field input { width: 100%; padding: 7px; border-radius: 6px; border: 1px solid #333; background: #2a2a2a; color: #fff; box-sizing: border-box; }
+    details summary { cursor: pointer; color: #bbb; font-size: 0.9rem; }
+    .history-filter { display: flex; gap: 6px; }
+    .filter-link { padding: 4px 10px; border-radius: 6px; background: #2a2a2a; color: #ccc; text-decoration: none; font-size: 0.8rem; }
+    .filter-link.active { background: #00b0ff; color: #111; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.78rem; }
+    th, td { padding: 7px 3px; text-align: center; border-bottom: 1px solid #2c2c2c; }
+    th { color: #888; }
+    .badge { padding: 2px 6px; border-radius: 4px; font-weight: 700; color: #fff; }
+    .badge-a { background: #1565c0; }
+    .badge-b { background: #6a1b9a; }
+    .badge-c { background: #00838f; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header-box">
+      <span id="led-status" class="led-indicator led-empty" title="Checking status..."></span>
+      <h1>Tiggo7 A/B/C Trip Tracker</h1>
+    </div>
+
+    <div class="sub-status-bar">
+      <span>12V: <strong id="val-volt12">{{ "%.1f"|format(telemetry.volt12) }}V</strong></span>
+      <span>|</span>
+      <span>Tyre Min: <strong id="val-tyre">{{ telemetry.min_tyre }}</strong></span>
+    </div>
+
+    <div class="card current-trip-card" id="swipeCard">
+      <div class="trip-header">
+        <button type="button" class="nav-btn" onclick="stepTrack(-1)">←</button>
+        <div class="trip-title" id="trackTitle">Current Trip (A)</div>
+        <button type="button" class="nav-btn" onclick="stepTrack(1)">→</button>
+      </div>
+      <div class="pill-row">
+        <button type="button" class="pill" data-track="A" onclick="setTrack('A')">A (Auto)</button>
+        <button type="button" class="pill" data-track="B" onclick="setTrack('B')">B</button>
+        <button type="button" class="pill" data-track="C" onclick="setTrack('C')">C</button>
+      </div>
+      <div id="trackBody"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong style="color:#00b0ff;">Efficiency Trend</strong>
+        <select id="intervalSelector" onchange="updateEfficiencyChart()" style="background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:4px;padding:4px;">
+          <option value="900">15 Mins</option>
+          <option value="1800" selected>30 Mins</option>
+          <option value="3600">60 Mins</option>
+          <option value="86400">1 Day</option>
+        </select>
+      </div>
+      <div class="chart-container">
+        <canvas id="efficiencyChart"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <details style="margin-bottom: 12px;">
+        <summary>Tariff & Price Settings</summary>
+        <form action="{{ url_for('update_rates', trip=initial_track) }}" method="POST">
+          <div class="rates-form">
+            <div class="rates-field">
+              <label>Fuel (RM/L)</label>
+              <input type="number" step="0.01" name="fuel_price_per_l" value="{{ rates.fuel_price_per_l }}">
+            </div>
+            <div class="rates-field">
+              <label>Elec (RM/kWh)</label>
+              <input type="number" step="0.01" name="elec_price_per_kwh" value="{{ rates.elec_price_per_kwh }}">
+            </div>
+          </div>
+          <button type="submit" class="btn btn-save">Save Rates</button>
+        </form>
+      </details>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <strong>Trip History</strong>
+        <div class="history-filter">
+          <a class="filter-link {{ 'active' if selected_trip == 'ALL' else '' }}" href="/?trip=ALL">All</a>
+          <a class="filter-link {{ 'active' if selected_trip == 'A' else '' }}" href="/?trip=A">A</a>
+          <a class="filter-link {{ 'active' if selected_trip == 'B' else '' }}" href="/?trip=B">B</a>
+          <a class="filter-link {{ 'active' if selected_trip == 'C' else '' }}" href="/?trip=C">C</a>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Trip</th><th>End</th><th>km</th><th>kWh</th><th>L</th><th>Cost</th><th>/100km</th></tr>
+        </thead>
+        <tbody>
+          {% for item in completed_trips %}
+          <tr>
+            <td><span class="badge badge-{{ item.trip.trip_type|lower }}">{{ item.trip.trip_type }}</span></td>
+            <td>{{ item.trip.end_time[5:16] if item.trip.end_time else '--' }}</td>
+            <td>{{ "%.0f"|format(item.trip.distance or 0) }}</td>
+            <td>{{ "%.2f"|format(item.batt_used) }}</td>
+            <td>{{ "%.1f"|format(item.fuel_used) }}</td>
+            <td>RM {{ "%.2f"|format(item.total_cost) }}</td>
+            <td>RM {{ "%.2f"|format(item.cost_per_100km) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const TRACKS = ['A', 'B', 'C'];
+    let currentTrack = "{{ initial_track }}";
+    const activeTrips = {{ active_map | tojson }};
+    const activeFlags = {
+      A: Boolean(activeTrips.A),
+      B: Boolean(activeTrips.B),
+      C: Boolean(activeTrips.C)
+    };
+
+    function formatElapsed(startStr) {
+      if (!startStr) return '-- hr -- min';
+      const diffMins = Math.max(0, Math.floor((Date.now() - new Date(startStr.replace(' ', 'T')).getTime()) / 60000));
+      const days = Math.floor(diffMins / 1440);
+      const hours = Math.floor((diffMins % 1440) / 60);
+      const mins = diffMins % 60;
+      return days > 0 ? `${days} D - ${hours} Hr` : `${hours} hr ${mins} min`;
+    }
+
+    function renderTrackCard() {
+      document.getElementById('trackTitle').innerText = `Current Trip (${currentTrack})`;
+      document.querySelectorAll('.pill').forEach(p => {
+        p.classList.toggle('active', p.dataset.track === currentTrack);
+      });
+
+      const trip = activeTrips[currentTrack];
+      const body = document.getElementById('trackBody');
+      const elapsed = trip ? formatElapsed(trip.start_time) : 'Ready';
+      const dist = trip ? `${Number(trip.live_dist || 0).toFixed(0)} km` : '0 km';
+
+      let actionHtml = '';
+      if (currentTrack === 'A') {
+        actionHtml = `<div class="auto-note">${trip ? 'Auto-recording in background (logger.py)' : 'Waiting for ignition (auto-start)'}</div>`;
+      } else if (trip) {
+        actionHtml = `<form method="POST" action="/end_trip/${currentTrack}"><button class="btn btn-end" type="submit">End Trip ${currentTrack}</button></form>`;
+      } else {
+        actionHtml = `<form method="POST" action="/start/${currentTrack}"><button class="btn btn-start" type="submit">Start Trip ${currentTrack}</button></form>`;
+      }
+
+      body.innerHTML = `
+        <div class="metric-box"><div class="metric-value" id="live-elapsed">${elapsed}</div><div class="metric-label">Elapsed Time</div></div>
+        <div class="metric-box"><div class="metric-value" id="live-mileage">${dist}</div><div class="metric-label">Active Mileage</div></div>
+        ${actionHtml}
+      `;
+    }
+
+    function setTrack(track) {
+      if (!TRACKS.includes(track)) return;
+      currentTrack = track;
+      renderTrackCard();
+      updateEfficiencyChart();
+    }
+
+    function stepTrack(delta) {
+      const idx = (TRACKS.indexOf(currentTrack) + delta + TRACKS.length) % TRACKS.length;
+      setTrack(TRACKS[idx]);
+    }
+
+    const swipeCard = document.getElementById('swipeCard');
+    let touchStartX = 0;
+    swipeCard.addEventListener('touchstart', e => { touchStartX = e.changedTouches[0].clientX; }, { passive: true });
+    swipeCard.addEventListener('touchend', e => {
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      if (Math.abs(dx) > 50) stepTrack(dx < 0 ? 1 : -1);
+    }, { passive: true });
+
+    const ctx = document.getElementById('efficiencyChart').getContext('2d');
+    const efficiencyChart = new Chart(ctx, {
+      type: 'bar',
+      data: { labels: [], datasets: [{ label: 'RM / 100km', data: [], backgroundColor: 'rgba(76, 175, 80, 0.65)', borderColor: '#4caf50', borderWidth: 1 }] },
+      options: {
+        responsive: false, maintainAspectRatio: false, animation: false,
+        layout: { padding: { left: 8, right: 12 } },
+        plugins: { legend: { display: false } },
+        scales: { y: { beginAtZero: true }, x: { ticks: { autoSkip: true, autoSkipPadding: 14 } } }
+      }
+    });
+
+    async function updateEfficiencyChart() {
+      try {
+        const interval = document.getElementById('intervalSelector').value;
+        const res = await fetch(`/api/efficiency-trend?trip=${currentTrack}&interval=${interval}`);
+        const data = await res.json();
+        const labels = [];
+        const values = [];
+        (data.efficiency || []).forEach((v, i) => {
+          const num = Number(v || 0);
+          if (num > 0) { values.push(num); labels.push((data.labels || [])[i]); }
+        });
+        const container = document.querySelector('.chart-container');
+        const width = Math.max(container.clientWidth, labels.length * 42);
+        efficiencyChart.data.labels = labels;
+        efficiencyChart.data.datasets[0].data = values;
+        efficiencyChart.resize(width, 220);
+        efficiencyChart.update();
+        container.scrollLeft = container.scrollWidth;
+      } catch (e) { console.error(e); }
+    }
+
+    async function checkTelemetryStatus() {
+      try {
+        const res = await fetch('/api/telemetry_status');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.volt12 !== undefined) document.getElementById('val-volt12').innerText = Number(data.volt12).toFixed(1) + 'V';
+        if (data.min_tyre !== undefined) document.getElementById('val-tyre').innerText = data.min_tyre;
+
+        const led = document.getElementById('led-status');
+        if (led) {
+          led.className = 'led-indicator';
+          if (data.car_status === 'ACTIVE') led.classList.add('led-ok');
+          else if (data.car_status === 'PARKED') led.classList.add('led-empty');
+          else led.classList.add('led-error');
+        }
+
+        const nextFlags = {
+          A: Boolean(data.trip_a_active),
+          B: Boolean(data.trip_b_active),
+          C: Boolean(data.trip_c_active)
+        };
+        const changed = TRACKS.some(t => nextFlags[t] !== activeFlags[t]);
+        Object.assign(activeFlags, nextFlags);
+        if (changed) {
+          window.location.reload();
+          return;
+        }
+
+        if (activeTrips[currentTrack]) {
+          const distKey = `dist_${currentTrack.toLowerCase()}`;
+          if (data[distKey] !== undefined) {
+            activeTrips[currentTrack].live_dist = data[distKey];
+            const el = document.getElementById('live-mileage');
+            if (el) el.innerText = `${Number(data[distKey]).toFixed(0)} km`;
+          }
+          const tEl = document.getElementById('live-elapsed');
+          if (tEl) tEl.innerText = formatElapsed(activeTrips[currentTrack].start_time);
+        }
+      } catch (e) {
+        const led = document.getElementById('led-status');
+        if (led) led.className = 'led-indicator led-error';
+        console.error(e);
+      }
+    }
+
+    renderTrackCard();
+    updateEfficiencyChart();
+    checkTelemetryStatus();
+    setInterval(checkTelemetryStatus, 10000);
+    setInterval(renderTrackCard, 10000);
+  </script>
+</body>
+</html>
+"""
 
 if __name__ == "__main__":
-  init_db()
-  app.run(host="0.0.0.0", port=8088)
+    init_db()
+    app.run(host="0.0.0.0", port=8088)
