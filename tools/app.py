@@ -516,33 +516,27 @@ SWIPE_HTML_TEMPLATE = """
   <title>Tiggo7 Trip Tracker</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 14px; display: flex; justify-content: center; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 8px 10px; display: flex; justify-content: center; }
     .container { width: 100%; max-width: 500px; }
-    .header-box { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 12px; }
-    h1 { font-size: 1.25rem; margin: 0; color: #fff; }
-    .led-indicator { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
-    .led-ok { background: #2ecc71; box-shadow: 0 0 10px #2ecc71; }
-    .led-empty { background: #f1c40f; box-shadow: 0 0 10px #f1c40f; }
-    .led-error { background: #e74c3c; box-shadow: 0 0 10px #e74c3c; }
-    .sub-status-bar { display: flex; justify-content: center; gap: 12px; background: #1e1e1e; padding: 10px; border-radius: 10px; margin-bottom: 14px; font-size: 0.9rem; }
+    .header-box { display: flex; align-items: center; justify-content: center; gap: 8px; margin-bottom: 6px; }
+    h1 { font-size: 1.05rem; margin: 0; color: #fff; }
+    .sub-status-bar { display: flex; justify-content: center; gap: 10px; background: #1e1e1e; padding: 5px 10px; border-radius: 8px; margin-bottom: 8px; font-size: 0.82rem; }
     .sub-status-bar strong { color: #4caf50; }
-    .card { background: #1e1e1e; border-radius: 12px; padding: 16px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
+    .card { background: #1e1e1e; border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; box-shadow: 0 3px 10px rgba(0,0,0,0.45); }
     .current-trip-card { touch-action: pan-y; user-select: none; }
-    .trip-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-    .nav-btn { background: transparent; border: none; color: #00b0ff; font-size: 1.6rem; cursor: pointer; padding: 4px 10px; }
-    .trip-title { font-size: 1.2rem; font-weight: 700; color: #00b0ff; }
-    .pill-row { display: flex; justify-content: center; gap: 8px; margin-bottom: 12px; }
-    .pill { border: 1px solid #444; background: #262626; color: #aaa; border-radius: 999px; padding: 4px 12px; font-size: 0.8rem; cursor: pointer; }
+    .trip-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .nav-btn { background: transparent; border: none; color: #00b0ff; font-size: 1.35rem; cursor: pointer; padding: 2px 8px; line-height: 1; }
+    .trip-title { font-size: 1.05rem; font-weight: 700; color: #00b0ff; }
+    .pill-row { display: flex; justify-content: center; gap: 6px; margin-bottom: 8px; }
+    .pill { border: 1px solid #444; background: #262626; color: #aaa; border-radius: 999px; padding: 3px 10px; font-size: 0.76rem; cursor: pointer; }
     .pill.active { border-color: #00b0ff; color: #fff; background: #0d3b54; }
-    .metric-box { border: 2px solid #00b0ff; border-radius: 8px; padding: 12px; text-align: center; margin-bottom: 10px; }
-    .metric-value { font-size: 1.35rem; font-weight: 700; color: #fff; }
-    .metric-label { font-size: 0.75rem; color: #90a4ae; text-transform: uppercase; margin-top: 2px; }
-    .btn { display: block; width: 100%; padding: 13px; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; color: #fff; cursor: pointer; text-decoration: none; text-align: center; box-sizing: border-box; }
-    .btn-start { background: #2e7d32; }
-    .btn-end { background: #c62828; }
-    .btn-save { background: #0288d1; margin-top: 10px; padding: 9px; font-size: 0.9rem; }
-    .auto-note { text-align: center; font-size: 0.85rem; color: #81c784; padding: 8px 0; }
-    .chart-container { position: relative; height: 235px; width: 100%; overflow-x: auto; overflow-y: hidden; padding-left: 8px; box-sizing: border-box; }
+    .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    .metric-box { border: 1.5px solid #00b0ff; border-radius: 8px; padding: 8px 6px; text-align: center; margin-bottom: 0; }
+    .metric-value { font-size: 1.15rem; font-weight: 700; color: #fff; line-height: 1.2; }
+    .metric-label { font-size: 0.68rem; color: #90a4ae; text-transform: uppercase; margin-top: 2px; }
+    .btn { display: block; width: 100%; padding: 9px; border: none; border-radius: 8px; font-size: 0.92rem; font-weight: 700; color: #fff; cursor: pointer; text-decoration: none; text-align: center; box-sizing: border-box; }
+    .auto-note { text-align: center; font-size: 0.78rem; color: #81c784; padding: 2px 0 0; }
+    .chart-container { position: relative; height: 195px; width: 100%; overflow-x: auto; overflow-y: hidden; padding-left: 4px; box-sizing: border-box; }  
     .rates-form { display: flex; gap: 10px; margin-top: 8px; }
     .rates-field { flex: 1; }
     .rates-field label { display: block; font-size: 0.75rem; color: #aaa; margin-bottom: 3px; }
@@ -558,6 +552,13 @@ SWIPE_HTML_TEMPLATE = """
     .badge-a { background: #1565c0; }
     .badge-b { background: #6a1b9a; }
     .badge-c { background: #00838f; }
+    .led-indicator { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+    .led-ok { background: #2ecc71; box-shadow: 0 0 10px #2ecc71; }
+    .led-empty { background: #f1c40f; box-shadow: 0 0 10px #f1c40f; }
+    .led-error { background: #e74c3c; box-shadow: 0 0 10px #e74c3c; }
+    .btn-start { background: #2e7d32; }
+    .btn-end { background: #c62828; }
+    .btn-save { background: #0288d1; margin-top: 10px; padding: 9px; font-size: 0.9rem; }
   </style>
 </head>
 <body>
@@ -696,8 +697,10 @@ SWIPE_HTML_TEMPLATE = """
       }
 
       body.innerHTML = `
-        <div class="metric-box"><div class="metric-value" id="live-elapsed">${elapsed}</div><div class="metric-label">Elapsed Time</div></div>
-        <div class="metric-box"><div class="metric-value" id="live-mileage">${dist}</div><div class="metric-label">Active Mileage</div></div>
+        <div class="metrics-grid">
+          <div class="metric-box"><div class="metric-value" id="live-elapsed">${elapsed}</div><div class="metric-label">Elapsed Time</div></div>
+          <div class="metric-box"><div class="metric-value" id="live-mileage">${dist}</div><div class="metric-label">Active Mileage</div></div>
+        </div>
         ${actionHtml}
       `;
     }
@@ -824,7 +827,7 @@ SWIPE_HTML_TEMPLATE = """
         const width = Math.max(container.clientWidth, labels.length * 42);
         efficiencyChart.data.labels = labels;
         efficiencyChart.data.datasets[0].data = values;
-        efficiencyChart.resize(width, 220);
+        efficiencyChart.resize(width, 185);
         efficiencyChart.update();
         container.scrollLeft = container.scrollWidth;
       } catch (e) { console.error(e); }
